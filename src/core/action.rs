@@ -1,0 +1,423 @@
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub type AppResult<T> = Result<T, String>;
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+pub fn id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!(
+        "{}-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Backend {
+    Foreground,
+    #[default]
+    Background,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Coordinates {
+    #[default]
+    Screen,
+    Client,
+    Normalized,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum Button {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Position {
+    pub x: f64,
+    pub y: f64,
+    pub mode: Coordinates,
+}
+impl Position {
+    pub fn client(&self, origin: (i32, i32), size: (i32, i32)) -> AppResult<(i32, i32)> {
+        if !self.x.is_finite() || !self.y.is_finite() || size.0 <= 0 || size.1 <= 0 {
+            return Err("Invalid position or empty client area".into());
+        }
+        let (x, y) = match self.mode {
+            Coordinates::Screen => (self.x - f64::from(origin.0), self.y - f64::from(origin.1)),
+            Coordinates::Client => (self.x, self.y),
+            Coordinates::Normalized => (
+                self.x * f64::from(size.0 - 1),
+                self.y * f64::from(size.1 - 1),
+            ),
+        };
+        if x < 0.0 || y < 0.0 || x >= f64::from(size.0) || y >= f64::from(size.1) {
+            return Err("Point is outside the selected target client area".into());
+        }
+        Ok((x.round() as i32, y.round() as i32))
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Key {
+    pub vk: u16,
+    pub scan: u16,
+    pub extended: bool,
+}
+impl Key {
+    pub fn vk(vk: u16) -> Self {
+        Self {
+            vk,
+            scan: 0,
+            extended: false,
+        }
+    }
+}
+pub fn parse_key(text: &str) -> AppResult<Key> {
+    let t = text.trim().to_uppercase();
+    let vk = match t.as_str() {
+        "SPACE" => 0x20,
+        "ENTER" => 0x0d,
+        "TAB" => 9,
+        "ESC" | "ESCAPE" => 0x1b,
+        "SHIFT" => 0x10,
+        "CTRL" | "CONTROL" => 0x11,
+        "ALT" => 0x12,
+        "LEFT" => 0x25,
+        "UP" => 0x26,
+        "RIGHT" => 0x27,
+        "DOWN" => 0x28,
+        "BACKSPACE" => 8,
+        "DELETE" => 0x2e,
+        "HOME" => 0x24,
+        "END" => 0x23,
+        "INSERT" => 0x2d,
+        "PAGEUP" => 0x21,
+        "PAGEDOWN" => 0x22,
+        _ if t.len() == 1 && t.as_bytes()[0].is_ascii_alphanumeric() => u16::from(t.as_bytes()[0]),
+        _ if t.starts_with('F') => t[1..]
+            .parse::<u16>()
+            .ok()
+            .filter(|n| (1..=24).contains(n))
+            .map(|n| 0x6f + n)
+            .ok_or("Use F1 through F24")?,
+        _ if t.starts_with("0X") => {
+            u16::from_str_radix(&t[2..], 16).map_err(|_| "Invalid hexadecimal virtual key")?
+        }
+        _ => return Err("Key: A–Z, 0–9, F1–F24, SPACE, CTRL, SHIFT, ALT, arrows, or 0xVK".into()),
+    };
+    if vk == 0 || vk > 254 {
+        return Err("Virtual key is out of range".into());
+    }
+    Ok(Key {
+        vk,
+        scan: 0,
+        extended: matches!(vk, 0x21..=0x28 | 0x2d | 0x2e),
+    })
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    KeyDown {
+        key: Key,
+    },
+    KeyUp {
+        key: Key,
+    },
+    Tap {
+        key: Key,
+        hold_ms: u64,
+    },
+    Combo {
+        keys: Vec<Key>,
+        hold_ms: u64,
+    },
+    Move {
+        position: Position,
+    },
+    Button {
+        button: Button,
+        down: bool,
+        position: Position,
+    },
+    Click {
+        position: Position,
+        button: Button,
+        count: u32,
+        hold_ms: u64,
+        interval_ms: u64,
+    },
+    Scroll {
+        position: Position,
+        vertical: i32,
+        horizontal: i32,
+    },
+    Wait {
+        ms: u64,
+    },
+    Repeat {
+        count: u32,
+        interval_ms: u64,
+        actions: Vec<Step>,
+    },
+    Stop,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub before_ms: u64,
+    pub after_ms: u64,
+    #[serde(default)]
+    pub target: Option<TargetIdentity>,
+    pub action: Action,
+}
+impl Step {
+    pub fn new(name: impl Into<String>, action: Action) -> Self {
+        Self {
+            id: id(),
+            name: name.into(),
+            enabled: true,
+            before_ms: 0,
+            after_ms: 0,
+            target: None,
+            action,
+        }
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{}{}  ·  {:?}",
+            if self.enabled { "" } else { "[off] " },
+            self.name,
+            self.action
+        )
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TargetIdentity {
+    pub process: String,
+    pub title: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Playback {
+    pub speed: f64,
+    pub repeats: u32,
+    pub loop_delay_ms: u64,
+    pub countdown_ms: u64,
+    pub min_interval_ms: u64,
+    pub max_actions_per_second: u32,
+    pub restore_cursor: bool,
+    pub pause_on_input: bool,
+}
+impl Default for Playback {
+    fn default() -> Self {
+        Self {
+            speed: 1.0,
+            repeats: 1,
+            loop_delay_ms: 250,
+            countdown_ms: 3000,
+            min_interval_ms: 5,
+            max_actions_per_second: 200,
+            restore_cursor: false,
+            pause_on_input: false,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub version: u32,
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub created: u64,
+    pub modified: u64,
+    pub target: TargetIdentity,
+    pub mouse_backend: Backend,
+    pub keyboard_backend: Backend,
+    pub playback: Playback,
+    pub points: Vec<Step>,
+    pub actions: Vec<Step>,
+    pub recording: Vec<Step>,
+    pub source: usize,
+    #[serde(default = "default_hotkeys")]
+    pub hotkeys: Vec<String>,
+}
+pub fn default_hotkeys() -> Vec<String> {
+    ["F5", "F6", "F7", "F8", "F9", "CTRL+SHIFT+ESC"]
+        .map(str::to_string)
+        .to_vec()
+}
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            id: id(),
+            name: "Untitled profile".into(),
+            description: String::new(),
+            created: now(),
+            modified: now(),
+            target: TargetIdentity::default(),
+            mouse_backend: Backend::Background,
+            keyboard_backend: Backend::Foreground,
+            playback: Playback::default(),
+            points: vec![],
+            actions: vec![],
+            recording: vec![],
+            source: 0,
+            hotkeys: default_hotkeys(),
+        }
+    }
+}
+impl Profile {
+    pub fn steps(&self) -> &[Step] {
+        match self.source {
+            1 => &self.actions,
+            2 => &self.recording,
+            _ => &self.points,
+        }
+    }
+    pub fn validate(&self, forbidden: &[u16]) -> AppResult<()> {
+        if self.version != 1 {
+            return Err(format!(
+                "Unsupported profile schema {}; expected 1",
+                self.version
+            ));
+        }
+        if self.name.is_empty()
+            || self.name.len() > 256
+            || self.description.len() > 16384
+            || self.source > 2
+            || self.hotkeys.len() != 6
+            || self.hotkeys.iter().any(|k| k.len() > 128)
+        {
+            return Err("Invalid profile metadata".into());
+        }
+        let p = &self.playback;
+        if !p.speed.is_finite()
+            || !(0.05..=20.0).contains(&p.speed)
+            || p.repeats > 1_000_000
+            || p.countdown_ms > 3_600_000
+            || p.loop_delay_ms > 86_400_000
+            || !(1..=1000).contains(&p.max_actions_per_second)
+            || !(1..=60_000).contains(&p.min_interval_ms)
+        {
+            return Err("Invalid playback settings".into());
+        }
+        let mut total = 0;
+        for steps in [&self.points, &self.actions, &self.recording] {
+            validate_steps(steps, 0, &mut total, forbidden)?;
+        }
+        Ok(())
+    }
+}
+fn validate_steps(
+    steps: &[Step],
+    depth: usize,
+    total: &mut usize,
+    forbidden: &[u16],
+) -> AppResult<()> {
+    if depth > 8 {
+        return Err("Repeat nesting is limited to 8 levels".into());
+    }
+    for s in steps {
+        *total += 1;
+        if *total > 100_000 {
+            return Err("Profile exceeds 100,000 actions".into());
+        }
+        if s.before_ms > 86_400_000 || s.after_ms > 86_400_000 || s.name.len() > 256 {
+            return Err("Action metadata or delay exceeds limit".into());
+        }
+        let key = |k: &Key| -> AppResult<()> {
+            if k.vk == 0 || k.vk > 254 || forbidden.contains(&k.vk) {
+                Err("Action uses an invalid key or an application control hotkey".into())
+            } else {
+                Ok(())
+            }
+        };
+        let pos = |p: &Position| -> AppResult<()> {
+            if !p.x.is_finite()
+                || !p.y.is_finite()
+                || p.x.abs() > 1_000_000.0
+                || p.y.abs() > 1_000_000.0
+                || (p.mode == Coordinates::Normalized
+                    && (!(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y)))
+            {
+                Err("Invalid coordinates".into())
+            } else {
+                Ok(())
+            }
+        };
+        match &s.action {
+            Action::KeyDown { key: k } | Action::KeyUp { key: k } => key(k)?,
+            Action::Tap { key: k, hold_ms } => {
+                key(k)?;
+                duration(*hold_ms)?;
+            }
+            Action::Combo { keys, hold_ms } => {
+                if keys.is_empty() || keys.len() > 16 {
+                    return Err("Combination needs 1–16 keys".into());
+                }
+                for k in keys {
+                    key(k)?;
+                }
+                duration(*hold_ms)?;
+            }
+            Action::Move { position } | Action::Button { position, .. } => pos(position)?,
+            Action::Scroll {
+                position,
+                vertical,
+                horizontal,
+            } => {
+                pos(position)?;
+                if vertical.unsigned_abs() > 32767 || horizontal.unsigned_abs() > 32767 {
+                    return Err("Scroll delta out of range".into());
+                }
+            }
+            Action::Click {
+                position,
+                count,
+                hold_ms,
+                interval_ms,
+                ..
+            } => {
+                pos(position)?;
+                if !(1..=100_000).contains(count) {
+                    return Err("Click count must be 1–100,000".into());
+                }
+                duration(*hold_ms)?;
+                duration(*interval_ms)?;
+            }
+            Action::Wait { ms } => duration(*ms)?,
+            Action::Repeat {
+                count,
+                interval_ms,
+                actions,
+            } => {
+                if !(1..=1_000_000).contains(count) || actions.is_empty() {
+                    return Err("Repeat needs actions and a count of 1–1,000,000".into());
+                }
+                duration(*interval_ms)?;
+                validate_steps(actions, depth + 1, total, forbidden)?;
+            }
+            Action::Stop => {}
+        }
+    }
+    Ok(())
+}
+fn duration(ms: u64) -> AppResult<()> {
+    if ms > 86_400_000 {
+        Err("Duration exceeds 24 hours".into())
+    } else {
+        Ok(())
+    }
+}

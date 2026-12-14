@@ -1,0 +1,79 @@
+use super::{action::*, engine::Input};
+use std::time::Instant;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordScope {
+    Target,
+    Global,
+}
+#[derive(Debug, Clone)]
+pub struct RecordOptions {
+    pub scope: RecordScope,
+    pub mouse: bool,
+    pub keyboard: bool,
+    pub movement: bool,
+}
+impl Default for RecordOptions {
+    fn default() -> Self {
+        Self {
+            scope: RecordScope::Target,
+            mouse: true,
+            keyboard: true,
+            movement: false,
+        }
+    }
+}
+pub struct Recorder {
+    pub options: RecordOptions,
+    pub steps: Vec<Step>,
+    pub started: Instant,
+    last: Instant,
+    pub overflow: bool,
+}
+impl Recorder {
+    pub fn new(options: RecordOptions) -> Self {
+        Self {
+            options,
+            steps: vec![],
+            started: Instant::now(),
+            last: Instant::now(),
+            overflow: false,
+        }
+    }
+    pub fn push(&mut self, input: Input, time: Instant) {
+        if self.steps.len() >= 100_000 {
+            self.overflow = true;
+            return;
+        }
+        if matches!(input, Input::Key(..)) && !self.options.keyboard {
+            return;
+        }
+        if !matches!(input, Input::Key(..)) && !self.options.mouse {
+            return;
+        }
+        if matches!(input, Input::Move(..))
+            && (!self.options.movement
+                || time.saturating_duration_since(self.last).as_millis() < 10)
+        {
+            return;
+        }
+        let action = match input {
+            Input::Key(key, true) => Action::KeyDown { key },
+            Input::Key(key, false) => Action::KeyUp { key },
+            Input::Move(position) => Action::Move { position },
+            Input::Button(button, down, position) => Action::Button {
+                button,
+                down,
+                position,
+            },
+            Input::Scroll(position, vertical, horizontal) => Action::Scroll {
+                position,
+                vertical,
+                horizontal,
+            },
+        };
+        let mut step = Step::new("Recorded", action);
+        step.before_ms = time.saturating_duration_since(self.last).as_millis() as u64;
+        self.last = time;
+        self.steps.push(step);
+    }
+}
