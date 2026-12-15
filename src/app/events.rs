@@ -323,7 +323,10 @@ impl App {
             Default::default()
         });
         u.set_current(if state.active() {
-            if !snap.status_detail.is_empty() && state.paused_like() {
+            if !snap.status_detail.is_empty()
+                && (state.paused_like()
+                    || matches!(state, State::ActivatingTarget | State::Countdown))
+            {
                 snap.status_detail.into()
             } else {
                 snap.current_name.into()

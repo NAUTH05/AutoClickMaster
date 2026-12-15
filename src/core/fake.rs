@@ -19,8 +19,10 @@ pub struct Observation {
     /// If `None`, `attempt_refocus` always returns `Ok(false)` (Windows refused activation).
     pub refocus_succeeds_on: Option<u32>,
     pub refocus_attempts: u32,
+    pub activate_calls: u32,
     pub restore_minimized_seen: bool,
     pub physical_gen: u64,
+    pub foreground_id: isize,
     /// Drop focus automatically after emitting the Nth input (1-based).
     pub lose_focus_after_emit: Option<usize>,
     pub validate_kinds: Vec<InputKind>,
@@ -36,8 +38,10 @@ impl Default for Observation {
             keyboard_foreground: false,
             refocus_succeeds_on: None,
             refocus_attempts: 0,
+            activate_calls: 0,
             restore_minimized_seen: false,
             physical_gen: 0,
+            foreground_id: 0,
             lose_focus_after_emit: None,
             validate_kinds: Vec::new(),
         }
@@ -118,6 +122,54 @@ impl InputBackend for FakeInput {
             return FocusStatus::NotRequired;
         }
         obs.focus
+    }
+    fn requires_foreground_for(&self, kind: InputKind) -> bool {
+        let obs = self.observation.lock().unwrap();
+        Self::requires_focus(&obs, kind)
+    }
+    fn foreground_window_id(&self) -> isize {
+        self.observation.lock().unwrap().foreground_id
+    }
+    fn activate_target(
+        &mut self,
+        cfg: &FocusConfig,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool, BackendError> {
+        self.observation.lock().unwrap().activate_calls += 1;
+        let started = Instant::now();
+        let timeout = std::time::Duration::from_millis(cfg.timeout_ms.max(200));
+        let cooldown = std::time::Duration::from_millis(cfg.cooldown_ms.clamp(10, 5_000));
+        let max_attempts = cfg.max_attempts.max(1);
+        for _ in 0..max_attempts {
+            if is_cancelled() {
+                return Ok(false);
+            }
+            if self.attempt_refocus(cfg.restore_minimized)? {
+                if cfg.stabilize_ms > 0 {
+                    let until = Instant::now() + std::time::Duration::from_millis(cfg.stabilize_ms);
+                    while Instant::now() < until {
+                        if is_cancelled() {
+                            return Ok(false);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                return Ok(true);
+            }
+            if started.elapsed() >= timeout {
+                break;
+            }
+            let wait_until = (Instant::now() + cooldown).min(started + timeout);
+            while Instant::now() < wait_until {
+                if is_cancelled() {
+                    return Ok(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        Err(BackendError::ActivationDenied(
+            "Windows denied foreground activation. Focus the target window manually.".into(),
+        ))
     }
     fn attempt_refocus(&mut self, restore_minimized: bool) -> Result<bool, BackendError> {
         let mut obs = self.observation.lock().unwrap();

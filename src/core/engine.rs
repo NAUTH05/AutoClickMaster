@@ -10,6 +10,8 @@ pub enum State {
     Idle,
     Recording,
     Preparing,
+    ActivatingTarget,
+    Countdown,
     Running,
     Paused,
     PausedInput,
@@ -26,6 +28,8 @@ impl State {
         matches!(
             self,
             Self::Preparing
+                | Self::ActivatingTarget
+                | Self::Countdown
                 | Self::Running
                 | Self::Paused
                 | Self::PausedInput
@@ -44,14 +48,16 @@ impl State {
         match self {
             Self::Idle => "Ready",
             Self::Recording => "Recording",
-            Self::Preparing => "Starting",
+            Self::Preparing => "Preparing…",
+            Self::ActivatingTarget => "Activating target…",
+            Self::Countdown => "Starting playback…",
             Self::Running => "Running",
             Self::Paused => "Paused by user",
             Self::PausedInput => "Paused (input)",
             Self::WaitingForFocus => "Waiting for focus",
-            Self::RecoveringFocus => "Recovering focus",
+            Self::RecoveringFocus => "Recovering target focus…",
             Self::TargetUnavailable => "Target unavailable",
-            Self::RecoveryFailed => "Recovery failed",
+            Self::RecoveryFailed => "Activation denied",
             Self::Stopping => "Stopping",
             Self::Completed => "Completed",
             Self::Error => "Error",
@@ -82,6 +88,7 @@ pub enum BackendError {
     TargetUnavailable(String),
     PositionBlocked(String),
     PhysicalConflict(String),
+    ActivationDenied(String),
     Fatal(String),
 }
 impl BackendError {
@@ -92,6 +99,7 @@ impl BackendError {
             | Self::TargetUnavailable(s)
             | Self::PositionBlocked(s)
             | Self::PhysicalConflict(s)
+            | Self::ActivationDenied(s)
             | Self::Fatal(s) => s,
         }
     }
@@ -102,6 +110,7 @@ impl BackendError {
             | Self::TargetUnavailable(s)
             | Self::PositionBlocked(s)
             | Self::PhysicalConflict(s)
+            | Self::ActivationDenied(s)
             | Self::Fatal(s) => s,
         }
     }
@@ -111,6 +120,8 @@ impl BackendError {
 pub struct Snapshot {
     pub state: State,
     preparing: bool,
+    pending_resume_activation: bool,
+    running_since: Option<Instant>,
     pub current: String,
     pub current_name: String,
     /// Low-level input events submitted to the backend.
@@ -129,6 +140,8 @@ impl Default for Snapshot {
         Self {
             state: State::Idle,
             preparing: false,
+            pending_resume_activation: false,
+            running_since: None,
             current: String::new(),
             current_name: String::new(),
             actions: 0,
@@ -164,6 +177,12 @@ pub trait InputBackend: Send {
     fn select_target(&mut self, _target: Option<&TargetIdentity>) -> AppResult<()> {
         Ok(())
     }
+    fn select_target_checked(
+        &mut self,
+        target: Option<&TargetIdentity>,
+    ) -> Result<(), BackendError> {
+        self.select_target(target).map_err(BackendError::Fatal)
+    }
     fn pause(&mut self) {
         self.release_all();
     }
@@ -179,8 +198,57 @@ pub trait InputBackend: Send {
     fn focus_status(&self, _kind: InputKind) -> FocusStatus {
         FocusStatus::Focused
     }
+    fn requires_foreground_for(&self, _kind: InputKind) -> bool {
+        false
+    }
     fn attempt_refocus(&mut self, _restore_minimized: bool) -> Result<bool, BackendError> {
         Ok(false)
+    }
+    /// Full activation with verification & stabilization (WinInput delegates to FocusManager).
+    /// Returns `Ok(true)` if target is now verified focused, `Ok(false)` if cancelled,
+    /// or `Err(BackendError)` on denial / minimized-blocked / target-unavailable.
+    fn activate_target(
+        &mut self,
+        cfg: &FocusConfig,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool, BackendError> {
+        let started = Instant::now();
+        let timeout = Duration::from_millis(cfg.timeout_ms.max(200));
+        let cooldown = Duration::from_millis(cfg.cooldown_ms.clamp(10, 5_000));
+        let max_attempts = cfg.max_attempts.max(1);
+        for _ in 0..max_attempts {
+            if is_cancelled() {
+                return Ok(false);
+            }
+            if self.attempt_refocus(cfg.restore_minimized)? {
+                if cfg.stabilize_ms > 0 {
+                    let until = Instant::now() + Duration::from_millis(cfg.stabilize_ms);
+                    while Instant::now() < until {
+                        if is_cancelled() {
+                            return Ok(false);
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                return Ok(true);
+            }
+            if started.elapsed() >= timeout {
+                break;
+            }
+            let wait_until = (Instant::now() + cooldown).min(started + timeout);
+            while Instant::now() < wait_until {
+                if is_cancelled() {
+                    return Ok(false);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Err(BackendError::ActivationDenied(
+            "Windows denied foreground activation. Focus the target window manually.".into(),
+        ))
+    }
+    fn foreground_window_id(&self) -> isize {
+        0
     }
     fn physical_generation(&self) -> u64 {
         0
@@ -288,6 +356,7 @@ impl Engine {
             runner.backend.release_all();
             let mut d = shared.data.lock().unwrap_or_else(|e| e.into_inner());
             d.elapsed = runner.started.elapsed();
+            d.running_since = None;
             match result {
                 Ok(Ok(())) => {
                     d.state = State::Completed;
@@ -324,17 +393,25 @@ impl Engine {
     pub fn pause_resume(&self) {
         let mut d = self.shared.data.lock().unwrap();
         match d.state {
-            State::Running | State::Preparing | State::WaitingForFocus | State::RecoveringFocus => {
+            State::Running
+            | State::Preparing
+            | State::ActivatingTarget
+            | State::Countdown
+            | State::WaitingForFocus
+            | State::RecoveringFocus => {
                 d.state = State::Paused;
+                d.running_since = None;
                 d.status_detail = "Paused by user".into();
             }
             State::Paused | State::PausedInput => {
                 d.state = if d.preparing {
                     State::Preparing
                 } else {
+                    d.pending_resume_activation = true;
                     State::Running
                 };
-                d.status_detail.clear();
+                d.running_since = Some(Instant::now());
+                d.status_detail = "Playback resumed".into();
             }
             _ => {}
         }
@@ -346,11 +423,14 @@ impl Engine {
             d.state,
             State::Running
                 | State::Preparing
+                | State::ActivatingTarget
+                | State::Countdown
                 | State::WaitingForFocus
                 | State::RecoveringFocus
                 | State::PausedInput
         ) {
             d.state = State::Paused;
+            d.running_since = None;
             d.status_detail = "Paused by user".into();
             self.shared.wake.notify_all();
         }
@@ -358,13 +438,17 @@ impl Engine {
     pub fn stop(&self) {
         self.request_stop();
     }
+    /// Only pause on physical input when actually `Running` and past the brief 150 ms
+    /// grace period after Start/Resume (so releasing the Start mouse button or F6 hotkey
+    /// never falsely pauses automation).
     pub fn pause_for_input(&self) {
         let mut d = self.shared.data.lock().unwrap();
-        if matches!(
-            d.state,
-            State::Running | State::WaitingForFocus | State::RecoveringFocus
-        ) {
+        if d.state == State::Running
+            && d.running_since
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(150))
+        {
             d.state = State::PausedInput;
+            d.running_since = None;
             d.status_detail = "Paused due to physical input".into();
             self.shared.wake.notify_all();
         }
@@ -373,6 +457,7 @@ impl Engine {
         let mut d = self.shared.data.lock().unwrap();
         if d.state.active() {
             d.state = State::Stopping;
+            d.running_since = None;
             d.status_detail = "Stopping…".into();
         }
         self.shared.wake.notify_all();
@@ -448,6 +533,14 @@ enum CheckpointOutcome {
 }
 
 impl Runner {
+    fn is_cancelled_or_paused(&self) -> bool {
+        let d = self.shared.data.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(
+            d.state,
+            State::Stopping | State::Paused | State::PausedInput
+        )
+    }
+
     fn sleep_interruptible(&mut self, duration: Duration) -> Result<(), RunError> {
         let until = Instant::now() + duration;
         loop {
@@ -470,33 +563,148 @@ impl Runner {
         }
     }
 
-    fn wait_while_paused(&mut self) -> Result<bool, RunError> {
-        let mut d = self.shared.data.lock().unwrap();
-        if !matches!(d.state, State::Paused | State::PausedInput) {
-            return Ok(false);
+    /// Proactive target activation used on Start (when `auto_focus_on_start` is true)
+    /// and on explicit Resume. Never runs for background-only playback.
+    fn activate_on_start_or_resume(
+        &mut self,
+        kind: InputKind,
+        is_startup: bool,
+    ) -> Result<(), RunError> {
+        if !self.backend.requires_foreground_for(kind) {
+            return Ok(());
         }
-        let start = Instant::now();
-        drop(d);
-        self.backend.pause();
-        d = self.shared.data.lock().unwrap();
-        while matches!(d.state, State::Paused | State::PausedInput) {
-            d = self.shared.wake.wait(d).unwrap();
+        match self.backend.focus_status(kind) {
+            FocusStatus::Focused | FocusStatus::NotRequired => {
+                let mut d = self.shared.data.lock().unwrap();
+                if d.state == State::Stopping {
+                    return Err(RunError::Cancelled);
+                }
+                if is_startup {
+                    d.status_detail = "Target focused".into();
+                }
+                return Ok(());
+            }
+            FocusStatus::Unavailable => {
+                return Err(RunError::TargetUnavailable(
+                    "Target window unavailable; select it again.".into(),
+                ));
+            }
+            FocusStatus::Minimized | FocusStatus::Unfocused => {}
         }
-        self.deadline += start.elapsed();
-        if d.state == State::Stopping {
-            return Err(RunError::Cancelled);
+
+        {
+            let mut d = self.shared.data.lock().unwrap();
+            if d.state == State::Stopping {
+                return Err(RunError::Cancelled);
+            }
+            if matches!(d.state, State::Paused | State::PausedInput) {
+                return Ok(());
+            }
+            d.state = State::ActivatingTarget;
+            d.running_since = None;
+            d.status_detail = "Activating target…".into();
         }
-        drop(d);
-        match self.backend.resume() {
-            Ok(()) => Ok(true),
-            Err(e) => {
-                // If resume validation fails due to focus loss, let the next validation handle recovery.
-                if e.contains("focus") || e.contains("minimized") {
-                    Ok(true)
+
+        let shared = self.shared.clone();
+        let is_cancelled = move || {
+            let d = shared.data.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(
+                d.state,
+                State::Stopping | State::Paused | State::PausedInput
+            )
+        };
+        let cfg = self.settings.focus.clone();
+        match self.backend.activate_target(&cfg, &is_cancelled) {
+            Ok(true) => {
+                let mut d = self.shared.data.lock().unwrap();
+                if d.state == State::Stopping {
+                    return Err(RunError::Cancelled);
+                }
+                if matches!(d.state, State::Paused | State::PausedInput) {
+                    return Ok(());
+                }
+                d.status_detail = if is_startup {
+                    "Target focused".into()
                 } else {
-                    Err(RunError::Failed(e))
+                    "Playback resumed".into()
+                };
+                Ok(())
+            }
+            Ok(false) => {
+                let d = self.shared.data.lock().unwrap();
+                if d.state == State::Stopping {
+                    Err(RunError::Cancelled)
+                } else {
+                    // Paused during activation; let wait_while_paused handle it.
+                    Ok(())
                 }
             }
+            Err(BackendError::TargetUnavailable(e)) => Err(RunError::TargetUnavailable(e)),
+            Err(BackendError::TargetMinimized(e) | BackendError::ActivationDenied(e)) => {
+                Err(RunError::RecoveryFailed(e))
+            }
+            Err(e) => Err(RunError::Failed(e.into_string())),
+        }
+    }
+
+    fn wait_while_paused(&mut self, kind: InputKind) -> Result<bool, RunError> {
+        let eff_kind = if kind == InputKind::Any {
+            self.default_kind
+        } else {
+            kind
+        };
+        let mut d = self.shared.data.lock().unwrap();
+        let mut did_pause = false;
+        let start = Instant::now();
+        if matches!(d.state, State::Paused | State::PausedInput) {
+            did_pause = true;
+            drop(d);
+            self.backend.pause();
+            d = self.shared.data.lock().unwrap();
+            while matches!(d.state, State::Paused | State::PausedInput) {
+                d = self.shared.wake.wait(d).unwrap();
+            }
+            if d.state == State::Stopping {
+                self.deadline += start.elapsed();
+                return Err(RunError::Cancelled);
+            }
+        }
+        let pending_resume = std::mem::take(&mut d.pending_resume_activation);
+        if !did_pause && !pending_resume {
+            return Ok(false);
+        }
+        let preparing = d.preparing;
+        drop(d);
+
+        // On explicit Resume, automatically activate target if Auto Focus on Start is enabled.
+        if !preparing && self.settings.focus.auto_focus_on_start {
+            self.activate_on_start_or_resume(eff_kind, false)?;
+            let mut d = self.shared.data.lock().unwrap();
+            if d.state == State::Stopping {
+                self.deadline += start.elapsed();
+                return Err(RunError::Cancelled);
+            }
+            if d.state == State::ActivatingTarget {
+                d.state = State::Running;
+                d.running_since = Some(Instant::now());
+                d.status_detail = "Playback resumed".into();
+            }
+        }
+
+        if did_pause {
+            self.deadline += start.elapsed();
+            match self.backend.resume() {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    if e.contains("focus") || e.contains("minimized") {
+                        Ok(true)
+                    } else {
+                        Err(RunError::Failed(e))
+                    }
+                }
+            }
+        } else {
+            Ok(true)
         }
     }
 
@@ -534,6 +742,7 @@ impl Runner {
             }
             if d.state != State::Paused {
                 d.state = State::WaitingForFocus;
+                d.running_since = None;
                 d.status_detail = reason;
             }
         }
@@ -547,7 +756,7 @@ impl Runner {
                     }
                     State::Paused | State::PausedInput => {
                         drop(d);
-                        self.wait_while_paused()?;
+                        self.wait_while_paused(kind)?;
                         self.deadline += start.elapsed();
                         return Ok(CheckpointOutcome::Recovered);
                     }
@@ -562,9 +771,8 @@ impl Runner {
                         return Err(RunError::Cancelled);
                     }
                     if d.state == State::Paused {
-                        // Manual pause always wins over automatic resume.
                         drop(d);
-                        self.wait_while_paused()?;
+                        self.wait_while_paused(kind)?;
                         self.deadline += start.elapsed();
                         return Ok(CheckpointOutcome::Recovered);
                     }
@@ -575,23 +783,25 @@ impl Runner {
                         } else {
                             State::Running
                         };
-                        d.status_detail.clear();
+                        d.running_since = Some(Instant::now());
+                        d.status_detail = "Playback resumed".into();
                         d.focus_recoveries += 1;
                         drop(d);
                         let _ = self.backend.resume();
                         return Ok(CheckpointOutcome::Recovered);
                     } else {
                         d.state = State::Paused;
+                        d.running_since = None;
                         d.status_detail = "Target focused — click Resume to continue".into();
                         drop(d);
-                        self.wait_while_paused()?;
+                        self.wait_while_paused(kind)?;
                         return Ok(CheckpointOutcome::Recovered);
                     }
                 }
                 FocusStatus::Unavailable => {
                     self.deadline += start.elapsed();
                     return Err(RunError::TargetUnavailable(
-                        "Target closed or handle changed while waiting for focus".into(),
+                        "Target window unavailable while waiting for focus".into(),
                     ));
                 }
                 FocusStatus::Unfocused | FocusStatus::Minimized => {
@@ -614,7 +824,7 @@ impl Runner {
         reason: String,
     ) -> Result<CheckpointOutcome, RunError> {
         let start = Instant::now();
-        let gen_before = self.backend.physical_generation();
+        let fg_at_loss = self.backend.foreground_window_id();
         self.backend.pause();
         let cfg = self.settings.focus.clone();
 
@@ -625,12 +835,13 @@ impl Runner {
             }
             if d.state == State::Paused {
                 drop(d);
-                self.wait_while_paused()?;
+                self.wait_while_paused(kind)?;
                 self.deadline += start.elapsed();
                 return Ok(CheckpointOutcome::Recovered);
             }
             d.state = State::RecoveringFocus;
-            d.status_detail = format!("Recovering target focus ({reason})");
+            d.running_since = None;
+            d.status_detail = format!("Recovering target focus… ({reason})");
         }
 
         let timeout = Duration::from_millis(cfg.timeout_ms);
@@ -647,7 +858,7 @@ impl Runner {
                     }
                     State::Paused | State::PausedInput => {
                         drop(d);
-                        self.wait_while_paused()?;
+                        self.wait_while_paused(kind)?;
                         self.deadline += start.elapsed();
                         return Ok(CheckpointOutcome::Recovered);
                     }
@@ -655,26 +866,38 @@ impl Runner {
                 }
             }
 
+            // Distinguish an intentional switch to ANOTHER foreground window from ordinary
+            // mouse movement: only treat it as a user app switch when the foreground window
+            // actually changed to a different non-target window during recovery.
+            let fg_now = self.backend.foreground_window_id();
             if cfg.pause_on_user_switch
                 && attempts > 0
-                && self.backend.physical_generation() != gen_before
+                && fg_now != 0
+                && fg_at_loss != 0
+                && fg_now != fg_at_loss
+                && self.backend.focus_status(kind) == FocusStatus::Unfocused
             {
                 let mut d = self.shared.data.lock().unwrap();
                 if d.state != State::Stopping && d.state != State::Paused {
                     d.state = State::PausedInput;
+                    d.running_since = None;
                     d.status_detail =
-                        "Paused: user activity detected while recovering focus".into();
+                        "Paused: user switched applications while recovering focus".into();
                 }
                 drop(d);
-                self.wait_while_paused()?;
+                self.wait_while_paused(kind)?;
                 self.deadline += start.elapsed();
                 return Ok(CheckpointOutcome::Recovered);
             }
 
             match self.backend.focus_status(kind) {
                 FocusStatus::Focused | FocusStatus::NotRequired => {
-                    // Brief settle for target window readiness.
-                    self.sleep_interruptible(cooldown.min(Duration::from_millis(80)))?;
+                    if cfg.stabilize_ms > 0 {
+                        self.sleep_interruptible(Duration::from_millis(cfg.stabilize_ms))?;
+                    }
+                    if self.is_cancelled_or_paused() {
+                        continue;
+                    }
                     let mut d = self.shared.data.lock().unwrap();
                     if d.state == State::Stopping {
                         self.deadline += start.elapsed();
@@ -682,7 +905,7 @@ impl Runner {
                     }
                     if d.state == State::Paused {
                         drop(d);
-                        self.wait_while_paused()?;
+                        self.wait_while_paused(kind)?;
                         self.deadline += start.elapsed();
                         return Ok(CheckpointOutcome::Recovered);
                     }
@@ -694,22 +917,24 @@ impl Runner {
                         } else {
                             State::Running
                         };
-                        d.status_detail.clear();
+                        d.running_since = Some(Instant::now());
+                        d.status_detail = "Playback resumed".into();
                         drop(d);
                         let _ = self.backend.resume();
                         return Ok(CheckpointOutcome::Recovered);
                     } else {
                         d.state = State::Paused;
-                        d.status_detail = "Focus recovered — click Resume to continue".into();
+                        d.running_since = None;
+                        d.status_detail = "Target focused — click Resume to continue".into();
                         drop(d);
-                        self.wait_while_paused()?;
+                        self.wait_while_paused(kind)?;
                         return Ok(CheckpointOutcome::Recovered);
                     }
                 }
                 FocusStatus::Unavailable => {
                     self.deadline += start.elapsed();
                     return Err(RunError::TargetUnavailable(
-                        "Target closed or became unavailable during focus recovery".into(),
+                        "Target window unavailable during focus recovery".into(),
                     ));
                 }
                 FocusStatus::Minimized if !cfg.restore_minimized => {
@@ -723,7 +948,7 @@ impl Runner {
                     if attempts >= cfg.max_attempts || start.elapsed() >= timeout {
                         self.deadline += start.elapsed();
                         return Err(RunError::RecoveryFailed(format!(
-                            "Could not restore target focus after {attempts} attempt(s). Focus the window manually."
+                            "Windows denied foreground activation after {attempts} attempt(s). Focus the target window manually."
                         )));
                     }
                     attempts += 1;
@@ -731,16 +956,13 @@ impl Runner {
                         let mut d = self.shared.data.lock().unwrap();
                         if d.state == State::RecoveringFocus {
                             d.status_detail = format!(
-                                "Recovering focus (attempt {attempts}/{})",
+                                "Recovering target focus… (attempt {attempts}/{})",
                                 cfg.max_attempts
                             );
                         }
                     }
                     match self.backend.attempt_refocus(cfg.restore_minimized) {
-                        Ok(true) => {
-                            // Next loop iteration will verify FocusStatus::Focused and settle.
-                            continue;
-                        }
+                        Ok(true) => continue,
                         Ok(false) => {
                             self.sleep_interruptible(cooldown)?;
                         }
@@ -748,7 +970,9 @@ impl Runner {
                             self.deadline += start.elapsed();
                             return Err(RunError::TargetUnavailable(e));
                         }
-                        Err(BackendError::TargetMinimized(e)) => {
+                        Err(
+                            BackendError::TargetMinimized(e) | BackendError::ActivationDenied(e),
+                        ) => {
                             self.deadline += start.elapsed();
                             return Err(RunError::RecoveryFailed(e));
                         }
@@ -771,7 +995,7 @@ impl Runner {
                     return Err(RunError::Cancelled);
                 }
             }
-            if self.wait_while_paused()? {
+            if self.wait_while_paused(kind)? {
                 recovered = true;
                 continue;
             }
@@ -794,16 +1018,20 @@ impl Runner {
                 Err(BackendError::TargetUnavailable(e)) => {
                     return Err(RunError::TargetUnavailable(e));
                 }
+                Err(BackendError::ActivationDenied(e)) => {
+                    return Err(RunError::RecoveryFailed(e));
+                }
                 Err(BackendError::PhysicalConflict(e)) => {
                     if self.settings.pause_on_input {
                         {
                             let mut d = self.shared.data.lock().unwrap();
                             if d.state != State::Stopping && d.state != State::Paused {
                                 d.state = State::PausedInput;
+                                d.running_since = None;
                                 d.status_detail = e;
                             }
                         }
-                        self.wait_while_paused()?;
+                        self.wait_while_paused(kind)?;
                         recovered = true;
                     } else {
                         return Err(RunError::Failed(e));
@@ -813,6 +1041,55 @@ impl Runner {
                     return Err(RunError::Failed(e));
                 }
             }
+        }
+    }
+
+    /// Interruptible countdown wait that checks Stop, manual Pause, and target liveness
+    /// without failing prematurely on unfocused targets before Countdown completes.
+    fn wait_countdown(&mut self, ms: u64) -> Result<(), RunError> {
+        if ms == 0 {
+            return Ok(());
+        }
+        {
+            let mut d = self.shared.data.lock().unwrap();
+            if d.state == State::Stopping {
+                return Err(RunError::Cancelled);
+            }
+            if !d.state.paused_like() {
+                d.state = State::Countdown;
+                d.status_detail = "Starting playback…".into();
+            }
+        }
+        self.deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            {
+                let d = self.shared.data.lock().unwrap();
+                if d.state == State::Stopping {
+                    return Err(RunError::Cancelled);
+                }
+            }
+            if self.wait_while_paused(self.default_kind)? {
+                continue;
+            }
+            if self.backend.focus_status(self.default_kind) == FocusStatus::Unavailable {
+                return Err(RunError::TargetUnavailable(
+                    "Target window unavailable during countdown".into(),
+                ));
+            }
+            let now = Instant::now();
+            if now >= self.deadline {
+                return Ok(());
+            }
+            let d = self.shared.data.lock().unwrap();
+            if d.state == State::Stopping || matches!(d.state, State::Paused | State::PausedInput) {
+                drop(d);
+                continue;
+            }
+            let _unused = self
+                .shared
+                .wake
+                .wait_timeout(d, (self.deadline - now).min(Duration::from_millis(60)))
+                .unwrap();
         }
     }
 
@@ -886,11 +1163,13 @@ impl Runner {
                     return Ok(());
                 }
                 Err(e @ (BackendError::FocusLost(_) | BackendError::TargetMinimized(_))) => {
-                    // Input was NOT delivered; recover and retry safely.
                     self.handle_focus_issue(kind, e)?;
                 }
                 Err(BackendError::TargetUnavailable(e)) => {
                     return Err(RunError::TargetUnavailable(e));
+                }
+                Err(BackendError::ActivationDenied(e)) => {
+                    return Err(RunError::RecoveryFailed(e));
                 }
                 Err(BackendError::PhysicalConflict(e)) => {
                     if self.settings.pause_on_input {
@@ -898,10 +1177,11 @@ impl Runner {
                             let mut d = self.shared.data.lock().unwrap();
                             if d.state != State::Stopping && d.state != State::Paused {
                                 d.state = State::PausedInput;
+                                d.running_since = None;
                                 d.status_detail = e;
                             }
                         }
-                        self.wait_while_paused()?;
+                        self.wait_while_paused(kind)?;
                     } else {
                         return Err(RunError::Failed(e));
                     }
@@ -914,8 +1194,6 @@ impl Runner {
     }
 
     fn hold(&mut self, ms: u64, kind: InputKind) -> Result<CheckpointOutcome, RunError> {
-        // A delayed press must not consume the requested hold duration.
-        // Other waits retain cumulative deadlines to avoid ordinary timing drift.
         if let Some(pressed) = self.last_emit {
             self.deadline = self.deadline.max(pressed);
         }
@@ -923,7 +1201,44 @@ impl Runner {
     }
 
     fn run(&mut self, steps: &[Step]) -> Result<(), RunError> {
-        self.wait(self.settings.countdown_ms, false)?;
+        // Stage 1: Preparing — check target liveness.
+        if self.backend.focus_status(self.default_kind) == FocusStatus::Unavailable {
+            return Err(RunError::TargetUnavailable(
+                "Target window unavailable; select it again.".into(),
+            ));
+        }
+
+        // Stage 2: Proactive startup activation (only when foreground is required and Auto Focus on Start is enabled).
+        if self.settings.focus.auto_focus_on_start
+            && self.backend.requires_foreground_for(self.default_kind)
+        {
+            self.activate_on_start_or_resume(self.default_kind, true)?;
+        }
+
+        // Stage 3: Countdown.
+        self.wait_countdown(self.settings.countdown_ms)?;
+
+        // Stage 4: Pre-Running focus verification — foreground playback NEVER enters Running
+        // until the target window is verified focused!
+        if self.backend.requires_foreground_for(self.default_kind) {
+            match self.backend.focus_status(self.default_kind) {
+                FocusStatus::Focused | FocusStatus::NotRequired => {}
+                FocusStatus::Unavailable => {
+                    return Err(RunError::TargetUnavailable(
+                        "Target window unavailable before playback started.".into(),
+                    ));
+                }
+                FocusStatus::Minimized | FocusStatus::Unfocused => {
+                    if self.settings.focus.auto_focus_on_start {
+                        self.activate_on_start_or_resume(self.default_kind, true)?;
+                    } else {
+                        self.checkpoint_for(self.default_kind)?;
+                    }
+                }
+            }
+        }
+
+        // Stage 5: Enter Running cleanly with fresh monotonic deadline.
         {
             let mut d = self.shared.data.lock().unwrap();
             if d.state == State::Stopping {
@@ -932,8 +1247,12 @@ impl Runner {
             d.preparing = false;
             if !d.state.paused_like() {
                 d.state = State::Running;
+                d.running_since = Some(Instant::now());
+                d.status_detail.clear();
             }
         }
+        self.deadline = Instant::now();
+
         let mut cycle = 0;
         loop {
             if !self.sequence(steps)? {
@@ -968,6 +1287,28 @@ impl Runner {
         }
     }
 
+    fn select_step_target(
+        &mut self,
+        target: Option<&TargetIdentity>,
+        kind: InputKind,
+    ) -> Result<(), RunError> {
+        loop {
+            match self.backend.select_target_checked(target) {
+                Ok(()) => return Ok(()),
+                Err(e @ (BackendError::FocusLost(_) | BackendError::TargetMinimized(_))) => {
+                    self.handle_focus_issue(kind, e)?;
+                }
+                Err(BackendError::TargetUnavailable(e)) => {
+                    return Err(RunError::TargetUnavailable(e));
+                }
+                Err(BackendError::ActivationDenied(e)) => {
+                    return Err(RunError::RecoveryFailed(e));
+                }
+                Err(e) => return Err(RunError::Failed(e.into_string())),
+            }
+        }
+    }
+
     fn sequence(&mut self, steps: &[Step]) -> Result<bool, RunError> {
         for s in steps.iter().filter(|s| s.enabled) {
             let kind = Self::step_kind(&s.action);
@@ -977,9 +1318,7 @@ impl Runner {
                 d.current.clone_from(&s.id);
                 d.current_name.clone_from(&s.name);
             }
-            self.backend
-                .select_target(s.target.as_ref())
-                .map_err(RunError::Failed)?;
+            self.select_step_target(s.target.as_ref(), kind)?;
             self.wait_for(s.before_ms, true, kind)?;
             match &s.action {
                 Action::KeyDown { key } => self.emit(Input::Key(*key, true))?,
@@ -990,8 +1329,6 @@ impl Runner {
                     if matches!(outcome, CheckpointOutcome::Ready) {
                         self.emit(Input::Key(*key, false))?;
                     } else {
-                        // Interruption during hold already released owned keys via backend.pause().
-                        // Ensure key-up is not duplicated, and do not replay the tap.
                         let _ = self.emit_release_only(Input::Key(*key, false));
                     }
                 }
@@ -1029,24 +1366,13 @@ impl Runner {
                         *hold_ms
                     };
                     for i in 0..*count {
-                        // Phase 1: Button down (retries safely if focus lost before delivery)
                         self.emit(Input::Button(*button, true, position.clone()))?;
-                        // Phase 2: Hold duration (if interrupted here, backend.pause() releases the
-                        // button cleanly; we MUST NOT replay button-down to avoid duplicate clicks).
                         let hold_outcome = self.hold(eff_hold, InputKind::Mouse)?;
                         if matches!(hold_outcome, CheckpointOutcome::Ready) {
-                            // Phase 3: Button up without moving the cursor again
-                            match self.emit_release_click(*button, position.clone())? {
-                                true => {
-                                    self.shared.data.lock().unwrap().logical_clicks += 1;
-                                }
-                                false => {
-                                    // Interrupted right before release; backend cleaned up.
-                                    // Do not replay this click.
-                                }
+                            if self.emit_release_click(*button, position.clone())? {
+                                self.shared.data.lock().unwrap().logical_clicks += 1;
                             }
                         } else {
-                            // Already released during pause/focus-loss cleanup; do not duplicate.
                             let _ = self.emit_release_only(Input::Button(
                                 *button,
                                 false,
@@ -1088,9 +1414,6 @@ impl Runner {
         Ok(true)
     }
 
-    /// Emits button-up for a click. Returns `Ok(true)` if delivered normally, `Ok(false)` if
-    /// focus was lost before release (in which case cleanup released the button and we must not
-    /// duplicate the click).
     fn emit_release_click(&mut self, button: Button, position: Position) -> Result<bool, RunError> {
         if matches!(
             self.checkpoint_for(InputKind::Mouse)?,
@@ -1117,6 +1440,7 @@ impl Runner {
                 Ok(false)
             }
             Err(BackendError::TargetUnavailable(e)) => Err(RunError::TargetUnavailable(e)),
+            Err(BackendError::ActivationDenied(e)) => Err(RunError::RecoveryFailed(e)),
             Err(
                 BackendError::PhysicalConflict(e)
                 | BackendError::PositionBlocked(e)
@@ -1126,7 +1450,6 @@ impl Runner {
     }
 
     fn emit_release_only(&mut self, input: Input) -> Result<(), RunError> {
-        // Best-effort release if still held; backend.emit_checked ignores non-held releases.
         let _ = self.backend.emit_checked(input);
         Ok(())
     }

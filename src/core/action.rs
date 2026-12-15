@@ -224,10 +224,23 @@ pub enum FocusPolicy {
     AutoRefocus,
 }
 
+fn default_true() -> bool {
+    true
+}
+fn default_stabilize_ms() -> u64 {
+    120
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FocusConfig {
+    /// Automatically activate the selected target window when starting or resuming foreground playback.
+    #[serde(default = "default_true")]
+    pub auto_focus_on_start: bool,
     pub policy: FocusPolicy,
+    /// Stabilization wait (ms) after the target receives foreground focus before dispatching input.
+    #[serde(default = "default_stabilize_ms")]
+    pub stabilize_ms: u64,
     pub timeout_ms: u64,
     pub max_attempts: u32,
     pub cooldown_ms: u64,
@@ -238,7 +251,9 @@ pub struct FocusConfig {
 impl Default for FocusConfig {
     fn default() -> Self {
         Self {
+            auto_focus_on_start: true,
             policy: FocusPolicy::StopOnFocusLoss,
+            stabilize_ms: default_stabilize_ms(),
             timeout_ms: 10_000,
             max_attempts: 3,
             cooldown_ms: 350,
@@ -439,6 +454,7 @@ impl Profile {
             || p.loop_delay_ms > 86_400_000
             || !(1..=1000).contains(&p.max_actions_per_second)
             || !(1..=60_000).contains(&p.min_interval_ms)
+            || p.focus.stabilize_ms > 5_000
             || !(500..=300_000).contains(&p.focus.timeout_ms)
             || !(1..=20).contains(&p.focus.max_attempts)
             || !(50..=10_000).contains(&p.focus.cooldown_ms)

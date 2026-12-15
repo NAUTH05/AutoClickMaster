@@ -28,25 +28,30 @@ impl Target {
         unsafe { IsIconic(self.hwnd()).as_bool() }
     }
     pub fn is_foreground(&self) -> bool {
-        unsafe { GetForegroundWindow() == self.hwnd() }
+        super::FocusManager::is_target_focused(self)
     }
     /// Attempt to restore foreground focus using documented Win32 APIs only.
     /// Never bypasses Windows focus restrictions, never restores minimized windows
     /// unless `restore_minimized` is explicitly enabled, and never focuses an unrelated process.
     pub fn attempt_refocus(&self, restore_minimized: bool) -> Result<bool, String> {
-        self.validate_identity()?;
-        let h = self.hwnd();
-        unsafe {
-            if IsIconic(h).as_bool() {
-                if !restore_minimized {
-                    return Err(
-                        "Target is minimized; restore it or enable minimized recovery.".into(),
-                    );
-                }
-                let _ = ShowWindow(h, SW_RESTORE);
+        let cfg = FocusConfig {
+            restore_minimized,
+            max_attempts: 1,
+            cooldown_ms: 150,
+            timeout_ms: 300,
+            stabilize_ms: 0,
+            ..FocusConfig::default()
+        };
+        match super::FocusManager::activate_and_verify(self, &cfg, &|| false) {
+            super::ActivationOutcome::AlreadyFocused
+            | super::ActivationOutcome::Activated { .. } => Ok(true),
+            super::ActivationOutcome::Denied { .. } | super::ActivationOutcome::Cancelled => {
+                Ok(false)
             }
-            let _ = SetForegroundWindow(h);
-            Ok(GetForegroundWindow() == h)
+            super::ActivationOutcome::MinimizedBlocked => {
+                Err("Target is minimized; restore it or enable minimized recovery.".into())
+            }
+            super::ActivationOutcome::TargetUnavailable(e) => Err(e),
         }
     }
     pub fn validate(&self, foreground: bool) -> AppResult<()> {
@@ -56,7 +61,7 @@ impl Target {
             if IsIconic(h).as_bool() {
                 return Err("Target is minimized; restore it and start again".into());
             }
-            if foreground && GetForegroundWindow() != h {
+            if foreground && !self.is_foreground() {
                 return Err("Target lost focus; foreground automation stopped".into());
             }
         }

@@ -60,8 +60,10 @@ impl App {
             .clone()
             .ok_or("Select a target window before starting.")?;
         let p = self.p();
-        if p.playback.focus.policy == FocusPolicy::AutoRefocus && p.playback.focus.restore_minimized
-        {
+        let can_restore_min = p.playback.focus.restore_minimized
+            && (p.playback.focus.auto_focus_on_start
+                || p.playback.focus.policy == FocusPolicy::AutoRefocus);
+        if can_restore_min {
             target.validate_identity()?;
         } else {
             target.validate(false)?;
@@ -109,14 +111,22 @@ impl App {
                 ));
             }
         }
+        let needs_fg = (usage.mouse && p.mouse_backend == Backend::Foreground)
+            || (usage.key && p.keyboard_backend == Backend::Foreground);
         let mut input = WinInput::new(
-            target,
+            target.clone(),
             p.mouse_backend,
             p.keyboard_backend,
             settings.restore_cursor,
         )?
         .with_click_config(settings.click.clone());
         input.bind(bound);
+        // Issue non-blocking activation hint while this app still holds foreground privileges
+        // from the user's Start click / hotkey. Never activate during background-only playback.
+        if needs_fg && settings.focus.auto_focus_on_start {
+            let _ =
+                FocusManager::request_activation_hint(&target, settings.focus.restore_minimized);
+        }
         self.host.pause_on_input(settings.pause_on_input);
         self.engine
             .start(steps, settings.clone(), Box::new(input))?;
@@ -129,13 +139,8 @@ impl App {
             }
             .into(),
         );
-        if (usage.mouse && p.mouse_backend == Backend::Foreground)
-            || (usage.key && p.keyboard_backend == Backend::Foreground)
-        {
+        if needs_fg && !settings.focus.auto_focus_on_start {
             match settings.focus.policy {
-                FocusPolicy::AutoRefocus => {
-                    self.toast(u, "Auto-refocus enabled. Target will be focused if needed.");
-                }
                 FocusPolicy::PauseUntilFocused => {
                     self.toast(
                         u,
@@ -145,6 +150,7 @@ impl App {
                 FocusPolicy::StopOnFocusLoss => {
                     self.toast(u, "Focus the target during the countdown.");
                 }
+                FocusPolicy::AutoRefocus => {}
             }
         }
         Ok(())

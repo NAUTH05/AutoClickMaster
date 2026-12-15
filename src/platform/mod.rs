@@ -1,9 +1,11 @@
 //! All unsafe Win32 interaction lives in this module tree. Handles never enter persisted profiles.
+mod focus;
 mod hooks;
 mod input;
 mod target;
 pub mod test_window;
 use crate::core::action::AppResult;
+pub use focus::*;
 pub use hooks::*;
 pub use input::*;
 use std::{os::windows::ffi::OsStrExt, path::Path};

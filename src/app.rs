@@ -156,6 +156,19 @@ impl App {
                 if self.host.record_info().is_some() {
                     u.set_paused(self.host.pause_recording())
                 } else {
+                    let snap = self.engine.snapshot();
+                    let resuming = matches!(snap.state, State::Paused | State::PausedInput);
+                    if resuming
+                        && self.p().playback.focus.auto_focus_on_start
+                        && (self.p().mouse_backend == Backend::Foreground
+                            || self.p().keyboard_backend == Backend::Foreground)
+                        && let Some(t) = &self.target
+                    {
+                        let _ = FocusManager::request_activation_hint(
+                            t,
+                            self.p().playback.focus.restore_minimized,
+                        );
+                    }
                     self.engine.pause_resume()
                 }
                 return Ok(());

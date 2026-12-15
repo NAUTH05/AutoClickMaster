@@ -129,11 +129,13 @@ impl App {
             return Err("Enter a profile name up to 256 bytes and a shorter description.".into());
         }
         let focus = FocusConfig {
+            auto_focus_on_start: u.get_auto_focus_start(),
             policy: match u.get_focus_policy() {
                 1 => FocusPolicy::PauseUntilFocused,
                 2 => FocusPolicy::AutoRefocus,
                 _ => FocusPolicy::StopOnFocusLoss,
             },
+            stabilize_ms: parse_duration(&u.get_focus_stabilize())?,
             timeout_ms: parse_duration(&u.get_focus_timeout())?,
             max_attempts: u
                 .get_focus_attempts()
@@ -189,12 +191,13 @@ impl App {
             focus,
             click,
         };
-        if !(500..=300_000).contains(&settings.focus.timeout_ms)
+        if settings.focus.stabilize_ms > 5_000
+            || !(500..=300_000).contains(&settings.focus.timeout_ms)
             || !(1..=20).contains(&settings.focus.max_attempts)
             || !(50..=10_000).contains(&settings.focus.cooldown_ms)
         {
             return Err(
-                "Focus recovery: timeout 500 ms–5 min, attempts 1–20, cooldown 50 ms–10 s.".into(),
+                "Focus recovery: stabilization <= 5 s, timeout 500 ms–5 min, attempts 1–20, cooldown 50 ms–10 s.".into(),
             );
         }
         if !(0..=16).contains(&settings.click.position_tolerance_px)

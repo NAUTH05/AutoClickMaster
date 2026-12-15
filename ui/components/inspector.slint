@@ -334,15 +334,52 @@ export component PlaybackOptions inherits Panel {
                     }
                 }
                 Small {
-                    text: "When target loses focus";
+                    text: "Focus management";
+                    color: Theme.accent;
+                    height: 17px;
+                }
+                CheckBox {
+                    text: "Auto Focus on Start";
+                    checked <=> Desk.auto-focus-start;
+                    enabled: !Desk.locked;
+                    toggled=> {
+                        Desk.send(Cmd.change);
+                    }
+                }
+                CheckBox {
+                    text: "Restore Minimized Window";
+                    checked <=> Desk.focus-restore-min;
+                    enabled: !Desk.locked;
+                    toggled=> {
+                        Desk.send(Cmd.change);
+                    }
+                }
+                Small {
+                    text: "On Focus Loss";
                     height: 17px;
                 }
                 ComboBox {
                     enabled: !Desk.locked;
-                    model: ["Stop automation","Pause and wait","Automatically refocus target"];
+                    model: ["Stop playback","Pause until focused","Auto refocus & continue"];
                     current-index: Desk.focus-policy;
                     selected(v)=> {
                         Desk.focus-policy=self.current-index;
+                        Desk.send(Cmd.change);
+                    }
+                }
+                CheckBox {
+                    text: "Resume After Recovery";
+                    checked <=> Desk.focus-resume;
+                    enabled: !Desk.locked;
+                    toggled=> {
+                        Desk.send(Cmd.change);
+                    }
+                }
+                CheckBox {
+                    text: "Pause on Physical User Input";
+                    checked <=> Desk.pause-input;
+                    enabled: !Desk.locked;
+                    toggled=> {
                         Desk.send(Cmd.change);
                     }
                 }
@@ -354,16 +391,8 @@ export component PlaybackOptions inherits Panel {
                         Desk.send(Cmd.change);
                     }
                 }
-                CheckBox {
-                    text: "Pause on physical input";
-                    checked <=> Desk.pause-input;
-                    enabled: !Desk.locked;
-                    toggled=> {
-                        Desk.send(Cmd.change);
-                    }
-                }
                 Btn {
-                    text: Desk.advanced-reliability ? "Hide advanced reliability" : "Advanced focus & click settings";
+                    text: Desk.advanced-reliability ? "Hide advanced reliability" : "Advanced retry & stabilization";
                     flat: true;
                     clicked=> {
                         Desk.advanced-reliability = !Desk.advanced-reliability;
@@ -372,8 +401,25 @@ export component PlaybackOptions inherits Panel {
                 if Desk.advanced-reliability: VerticalLayout {
                     spacing: 8px;
                     Small {
-                        text: "Focus recovery";
+                        text: "Activation & recovery timing";
                         color: Theme.accent;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Field {
+                            title: "Stabilization";
+                            value: Desk.focus-stabilize;
+                            edited(v)=> {
+                                Desk.focus-stabilize=v;
+                            }
+                        }
+                        Field {
+                            title: "Cooldown";
+                            value: Desk.focus-cooldown;
+                            edited(v)=> {
+                                Desk.focus-cooldown=v;
+                            }
+                        }
                     }
                     HorizontalLayout {
                         spacing: 6px;
@@ -385,34 +431,11 @@ export component PlaybackOptions inherits Panel {
                             }
                         }
                         Field {
-                            title: "Attempts";
+                            title: "Max attempts";
                             value: Desk.focus-attempts;
                             edited(v)=> {
                                 Desk.focus-attempts=v;
                             }
-                        }
-                    }
-                    Field {
-                        title: "Recovery cooldown";
-                        value: Desk.focus-cooldown;
-                        edited(v)=> {
-                            Desk.focus-cooldown=v;
-                        }
-                    }
-                    CheckBox {
-                        text: "Resume after recovery";
-                        checked <=> Desk.focus-resume;
-                        enabled: !Desk.locked;
-                        toggled=> {
-                            Desk.send(Cmd.change);
-                        }
-                    }
-                    CheckBox {
-                        text: "Restore minimized window";
-                        checked <=> Desk.focus-restore-min;
-                        enabled: !Desk.locked;
-                        toggled=> {
-                            Desk.send(Cmd.change);
                         }
                     }
                     CheckBox {

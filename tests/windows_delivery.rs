@@ -191,3 +191,121 @@ fn cooperative_1000_click_zero_missed_zero_duplicate_delivery() {
     assert_eq!(diag.last_up_xy, (100, 150));
     drop(receiver);
 }
+
+#[test]
+fn multiple_receiver_instances_preserve_distinct_target_identity_and_geometry() {
+    let r1 = Receiver(
+        Command::new(env!("CARGO_BIN_EXE_input_test_window"))
+            .spawn()
+            .unwrap(),
+    );
+    let r2 = Receiver(
+        Command::new(env!("CARGO_BIN_EXE_input_test_window"))
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    let (t1, t2) = loop {
+        let all = targets();
+        let a = all.iter().find(|t| t.pid == r1.0.id()).cloned();
+        let b = all.iter().find(|t| t.pid == r2.0.id()).cloned();
+        if let (Some(a), Some(b)) = (a, b) {
+            break (a, b);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "Receivers did not open"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_ne!(t1.handle, t2.handle);
+    assert_ne!(t1.pid, t2.pid);
+
+    // Move and resize target #1 before clicking
+    test_window::configure_receiver(&t1, false, Some((80, 90, 760, 480))).unwrap();
+    test_window::reset_diagnostics(&t1).unwrap();
+    test_window::reset_diagnostics(&t2).unwrap();
+
+    let mut input =
+        WinInput::new(t1.clone(), Backend::Background, Backend::Background, false).unwrap();
+    let p = Position {
+        x: 120.0,
+        y: 140.0,
+        mode: Coordinates::Client,
+    };
+    input
+        .emit(Input::Button(Button::Left, true, p.clone()))
+        .unwrap();
+    input.emit(Input::Button(Button::Left, false, p)).unwrap();
+
+    let drain = Instant::now();
+    let d1 = loop {
+        let d = test_window::diagnostics(&t1).unwrap();
+        if d.completed_clicks >= 1 || drain.elapsed() > Duration::from_secs(2) {
+            break d;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let d2 = test_window::diagnostics(&t2).unwrap();
+    assert_eq!(d1.completed_clicks, 1);
+    assert_eq!(d1.last_down_xy, (120, 140));
+    assert_eq!(
+        d2.completed_clicks, 0,
+        "Second instance must never receive clicks meant for instance #1"
+    );
+    drop(r1);
+    drop(r2);
+}
+
+#[test]
+fn focus_manager_handles_real_win32_window_safely() {
+    let receiver = Receiver(
+        Command::new(env!("CARGO_BIN_EXE_input_test_window"))
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    let t = loop {
+        if let Some(t) = targets().into_iter().find(|t| t.pid == receiver.0.id()) {
+            break t;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "Receiver did not open"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    // 1. Cancellation is honored immediately
+    let cfg = FocusConfig {
+        auto_focus_on_start: true,
+        max_attempts: 3,
+        cooldown_ms: 80,
+        timeout_ms: 600,
+        stabilize_ms: 20,
+        ..FocusConfig::default()
+    };
+    assert_eq!(
+        FocusManager::activate_and_verify(&t, &cfg, &|| true),
+        ActivationOutcome::Cancelled
+    );
+
+    // 2. Non-blocking hint + bounded activation returns a well-typed outcome (Activated/AlreadyFocused in interactive desktop, or Denied if OS restricts focus)
+    let _hint = FocusManager::request_activation_hint(&t, false);
+    let outcome = FocusManager::activate_and_verify(&t, &cfg, &|| false);
+    println!("Win32 FocusManager observed outcome: {outcome:?}");
+    assert!(matches!(
+        outcome,
+        ActivationOutcome::AlreadyFocused
+            | ActivationOutcome::Activated { .. }
+            | ActivationOutcome::Denied { .. }
+    ));
+
+    // 3. Closed target reports TargetUnavailable
+    drop(receiver);
+    let closed_outcome = FocusManager::activate_and_verify(&t, &cfg, &|| false);
+    assert!(matches!(
+        closed_outcome,
+        ActivationOutcome::TargetUnavailable(_)
+    ));
+}

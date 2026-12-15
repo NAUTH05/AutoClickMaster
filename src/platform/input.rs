@@ -63,7 +63,6 @@ pub struct WinInput {
     generation: u64,
     last_cursor: Option<(i32, i32)>,
     mouse_child: Option<HWND>,
-    armed: bool,
     last_ping: Option<Instant>,
     suspended: Vec<Input>,
     bound_targets: Vec<Target>,
@@ -107,7 +106,6 @@ impl WinInput {
             generation: physical_generation(),
             last_cursor: None,
             mouse_child: None,
-            armed: false,
             last_ping: None,
             suspended: Vec::new(),
             bound_targets: Vec::new(),
@@ -115,9 +113,6 @@ impl WinInput {
     }
 
     fn requires_foreground(&self, kind: InputKind) -> bool {
-        if !self.armed {
-            return false;
-        }
         match kind {
             InputKind::Mouse => self.mouse == Backend::Foreground,
             InputKind::Keyboard => self.keyboard == Backend::Foreground,
@@ -588,21 +583,71 @@ impl InputBackend for WinInput {
         }
     }
 
+    fn requires_foreground_for(&self, kind: InputKind) -> bool {
+        self.requires_foreground(kind)
+    }
+
+    fn foreground_window_id(&self) -> isize {
+        super::FocusManager::foreground_root()
+    }
+
+    fn activate_target(
+        &mut self,
+        cfg: &FocusConfig,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool, BackendError> {
+        match super::FocusManager::activate_and_verify(&self.target, cfg, is_cancelled) {
+            super::ActivationOutcome::AlreadyFocused
+            | super::ActivationOutcome::Activated { .. } => Ok(true),
+            super::ActivationOutcome::Cancelled => Ok(false),
+            super::ActivationOutcome::MinimizedBlocked => Err(BackendError::TargetMinimized(
+                "Target is minimized. Restore it or enable 'Restore minimized window'.".into(),
+            )),
+            super::ActivationOutcome::TargetUnavailable(e) => {
+                Err(BackendError::TargetUnavailable(e))
+            }
+            super::ActivationOutcome::Denied {
+                attempts,
+                last_api_ok,
+            } => Err(BackendError::ActivationDenied(format!(
+                "Windows denied foreground activation after {attempts} attempt(s) (SetForegroundWindow={last_api_ok}). Focus the target window manually."
+            ))),
+        }
+    }
+
     fn attempt_refocus(&mut self, restore_minimized: bool) -> Result<bool, BackendError> {
-        if let Err(e) = self.target.validate_identity() {
-            return Err(BackendError::TargetUnavailable(e));
-        }
-        if self.target.is_minimized() && !restore_minimized {
-            return Err(BackendError::TargetMinimized(
+        let cfg = FocusConfig {
+            restore_minimized,
+            max_attempts: 1,
+            cooldown_ms: 150,
+            timeout_ms: 300,
+            stabilize_ms: 0,
+            ..FocusConfig::default()
+        };
+        match super::FocusManager::activate_and_verify(&self.target, &cfg, &|| false) {
+            super::ActivationOutcome::AlreadyFocused
+            | super::ActivationOutcome::Activated { .. } => Ok(true),
+            super::ActivationOutcome::Denied { .. } | super::ActivationOutcome::Cancelled => {
+                Ok(false)
+            }
+            super::ActivationOutcome::MinimizedBlocked => Err(BackendError::TargetMinimized(
                 "Target is minimized; restore it or enable minimized recovery.".into(),
-            ));
+            )),
+            super::ActivationOutcome::TargetUnavailable(e) => {
+                Err(BackendError::TargetUnavailable(e))
+            }
         }
-        self.target
-            .attempt_refocus(restore_minimized)
-            .map_err(BackendError::Fatal)
     }
 
     fn select_target(&mut self, identity: Option<&TargetIdentity>) -> AppResult<()> {
+        self.select_target_checked(identity)
+            .map_err(BackendError::into_string)
+    }
+
+    fn select_target_checked(
+        &mut self,
+        identity: Option<&TargetIdentity>,
+    ) -> Result<(), BackendError> {
         let wanted = identity
             .cloned()
             .unwrap_or_else(|| self.default_target.identity());
@@ -610,10 +655,12 @@ impl InputBackend for WinInput {
             return Ok(());
         }
         if identity.is_none() {
-            self.default_target.validate(false)?;
+            self.default_target
+                .validate_identity()
+                .map_err(BackendError::TargetUnavailable)?;
             self.release_all();
             self.target = self.default_target.clone();
-            return self.validate();
+            return self.validate_for(InputKind::Any);
         }
         if let Some(cached) = self
             .bound_targets
@@ -621,22 +668,26 @@ impl InputBackend for WinInput {
             .find(|t| t.identity() == wanted)
             .cloned()
         {
-            cached.validate(false)?;
+            cached
+                .validate_identity()
+                .map_err(BackendError::TargetUnavailable)?;
             self.release_all();
             self.target = cached;
-            return self.validate();
+            return self.validate_for(InputKind::Any);
         }
         let matches = super::targets()
             .into_iter()
             .filter(|t| t.identity() == wanted)
             .collect::<Vec<_>>();
         if matches.len() != 1 {
-            return Err("Action target is closed or ambiguous; select and bind it again".into());
+            return Err(BackendError::TargetUnavailable(
+                "Action target is closed or ambiguous; select and bind it again".into(),
+            ));
         }
         self.release_all();
         self.target = matches[0].clone();
         self.bound_targets.push(self.target.clone());
-        self.validate()
+        self.validate_for(InputKind::Any)
     }
 
     fn validate_for(&mut self, kind: InputKind) -> Result<(), BackendError> {
@@ -678,7 +729,6 @@ impl InputBackend for WinInput {
     }
 
     fn emit_checked(&mut self, input: Input) -> Result<(), BackendError> {
-        self.armed = true;
         let kind = input.kind();
         self.validate_for(kind)?;
         match input {

@@ -17,6 +17,11 @@ fn fast_playback() -> Playback {
         min_interval_ms: 1,
         max_actions_per_second: 1000,
         loop_delay_ms: 1,
+        focus: FocusConfig {
+            auto_focus_on_start: false,
+            stabilize_ms: 0,
+            ..FocusConfig::default()
+        },
         click: ClickConfig {
             position_tolerance_px: 1,
             settle_delay_ms: 0,
@@ -467,6 +472,8 @@ fn legacy_profile_json_without_focus_or_click_config_deserializes_with_defaults(
     let p: Profile = serde_json::from_value(legacy).unwrap();
     p.validate(&[]).unwrap();
     assert_eq!(p.playback.focus.policy, FocusPolicy::StopOnFocusLoss);
+    assert!(p.playback.focus.auto_focus_on_start);
+    assert_eq!(p.playback.focus.stabilize_ms, 120);
     assert_eq!(p.playback.click, ClickConfig::default());
 }
 
@@ -512,4 +519,242 @@ fn deterministic_1000_click_reliability_and_large_point_collection() {
         .count();
     assert_eq!(downs, 1000);
     assert_eq!(ups, 1000);
+}
+
+#[test]
+fn auto_focus_on_start_activates_target_with_zero_countdown_and_no_missed_first_click() {
+    let engine = Engine::new();
+    let (backend, obs) = FakeInput::new();
+    {
+        let mut o = obs.lock().unwrap();
+        o.mouse_foreground = true;
+        o.focus = FocusStatus::Unfocused;
+        o.refocus_succeeds_on = Some(1);
+    }
+    let mut pb = fast_playback();
+    pb.countdown_ms = 0;
+    pb.focus.auto_focus_on_start = true;
+    pb.focus.stabilize_ms = 20;
+    pb.focus.policy = FocusPolicy::StopOnFocusLoss; // Startup auto-focus is independent of runtime policy!
+    engine
+        .start(
+            vec![click_step("First click", 100.0, 100.0, 2, 2, 2)],
+            pb,
+            Box::new(backend),
+        )
+        .unwrap();
+    wait_until(|| !engine.snapshot().state.active());
+    let snap = engine.snapshot();
+    assert_eq!(snap.state, State::Completed, "error: {}", snap.error);
+    assert_eq!(
+        snap.logical_clicks, 2,
+        "First click must not be missed after activation"
+    );
+    let o = obs.lock().unwrap();
+    assert_eq!(o.activate_calls, 1);
+    assert_eq!(o.inputs.len(), 4);
+}
+
+#[test]
+fn auto_focus_on_start_with_nonzero_countdown_activates_then_counts_down() {
+    let engine = Engine::new();
+    let (backend, obs) = FakeInput::new();
+    {
+        let mut o = obs.lock().unwrap();
+        o.mouse_foreground = true;
+        o.focus = FocusStatus::Unfocused;
+        o.refocus_succeeds_on = Some(1);
+    }
+    let mut pb = fast_playback();
+    pb.countdown_ms = 70;
+    pb.focus.auto_focus_on_start = true;
+    pb.focus.stabilize_ms = 10;
+    let started = Instant::now();
+    engine
+        .start(
+            vec![click_step("Click", 50.0, 50.0, 1, 2, 0)],
+            pb,
+            Box::new(backend),
+        )
+        .unwrap();
+    wait_until(|| !engine.snapshot().state.active());
+    assert!(started.elapsed() >= Duration::from_millis(65));
+    let snap = engine.snapshot();
+    assert_eq!(snap.state, State::Completed);
+    assert_eq!(snap.logical_clicks, 1);
+    assert_eq!(obs.lock().unwrap().activate_calls, 1);
+}
+
+#[test]
+fn auto_focus_on_start_restores_minimized_target_when_enabled() {
+    let engine = Engine::new();
+    let (backend, obs) = FakeInput::new();
+    {
+        let mut o = obs.lock().unwrap();
+        o.mouse_foreground = true;
+        o.focus = FocusStatus::Minimized;
+        o.refocus_succeeds_on = Some(1);
+    }
+    let mut pb = fast_playback();
+    pb.focus.auto_focus_on_start = true;
+    pb.focus.restore_minimized = true;
+    engine
+        .start(
+            vec![click_step("Click", 25.0, 25.0, 1, 2, 0)],
+            pb,
+            Box::new(backend),
+        )
+        .unwrap();
+    wait_until(|| !engine.snapshot().state.active());
+    assert_eq!(engine.snapshot().state, State::Completed);
+    assert_eq!(engine.snapshot().logical_clicks, 1);
+    assert!(obs.lock().unwrap().restore_minimized_seen);
+}
+
+#[test]
+fn explicit_resume_auto_activates_unfocused_target() {
+    let engine = Engine::new();
+    let (backend, obs) = FakeInput::new();
+    {
+        let mut o = obs.lock().unwrap();
+        o.mouse_foreground = true;
+        o.focus = FocusStatus::Focused;
+        o.refocus_succeeds_on = Some(1);
+    }
+    let mut pb = fast_playback();
+    pb.focus.auto_focus_on_start = true;
+    pb.focus.stabilize_ms = 10;
+    engine
+        .start(
+            vec![
+                Step::new("Wait", Action::Wait { ms: 120 }),
+                click_step("After resume", 30.0, 30.0, 1, 2, 0),
+            ],
+            pb,
+            Box::new(backend),
+        )
+        .unwrap();
+    wait_until(|| engine.snapshot().state == State::Running);
+    engine.pause();
+    wait_until(|| engine.snapshot().state == State::Paused);
+    // Simulate user switching away while paused
+    obs.lock().unwrap().focus = FocusStatus::Unfocused;
+    engine.pause_resume();
+    wait_until(|| !engine.snapshot().state.active());
+    let snap = engine.snapshot();
+    assert_eq!(snap.state, State::Completed, "error: {}", snap.error);
+    assert_eq!(snap.logical_clicks, 1);
+    assert_eq!(obs.lock().unwrap().activate_calls, 1);
+}
+
+#[test]
+fn stop_during_startup_activation_cancels_cleanly_without_clicking() {
+    let engine = Engine::new();
+    let (backend, obs) = FakeInput::new();
+    {
+        let mut o = obs.lock().unwrap();
+        o.mouse_foreground = true;
+        o.focus = FocusStatus::Unfocused;
+        o.refocus_succeeds_on = None; // Keep attempting until stopped
+    }
+    let mut pb = fast_playback();
+    pb.focus.auto_focus_on_start = true;
+    pb.focus.max_attempts = 10;
+    pb.focus.cooldown_ms = 200;
+    pb.focus.timeout_ms = 10_000;
+    engine
+        .start(
+            vec![click_step("Click", 10.0, 10.0, 1, 2, 0)],
+            pb,
+            Box::new(backend),
+        )
+        .unwrap();
+    wait_until(|| engine.snapshot().state == State::ActivatingTarget);
+    engine.shutdown();
+    assert_eq!(engine.snapshot().state, State::Idle);
+    assert!(obs.lock().unwrap().inputs.is_empty());
+}
+
+#[test]
+fn windows_denial_on_start_fails_safely_without_clicking_unrelated_window() {
+    let engine = Engine::new();
+    let (backend, obs) = FakeInput::new();
+    {
+        let mut o = obs.lock().unwrap();
+        o.mouse_foreground = true;
+        o.focus = FocusStatus::Unfocused;
+        o.refocus_succeeds_on = None;
+    }
+    let mut pb = fast_playback();
+    pb.focus.auto_focus_on_start = true;
+    pb.focus.max_attempts = 2;
+    pb.focus.cooldown_ms = 50;
+    pb.focus.timeout_ms = 1_000;
+    engine
+        .start(
+            vec![click_step("Click", 10.0, 10.0, 1, 2, 0)],
+            pb,
+            Box::new(backend),
+        )
+        .unwrap();
+    wait_until(|| !engine.snapshot().state.active());
+    let snap = engine.snapshot();
+    assert_eq!(snap.state, State::RecoveryFailed);
+    assert!(snap.error.contains("denied"));
+    assert!(obs.lock().unwrap().inputs.is_empty());
+}
+
+#[test]
+fn background_only_playback_never_attempts_target_activation() {
+    let engine = Engine::new();
+    let (backend, obs) = FakeInput::new();
+    {
+        let mut o = obs.lock().unwrap();
+        o.mouse_foreground = false;
+        o.keyboard_foreground = false;
+        o.focus = FocusStatus::Unfocused;
+    }
+    let mut pb = fast_playback();
+    pb.focus.auto_focus_on_start = true; // Even when enabled, background-only never activates!
+    engine
+        .start(
+            vec![click_step("BG Click", 20.0, 20.0, 2, 2, 2)],
+            pb,
+            Box::new(backend),
+        )
+        .unwrap();
+    wait_until(|| !engine.snapshot().state.active());
+    let snap = engine.snapshot();
+    assert_eq!(snap.state, State::Completed);
+    assert_eq!(snap.logical_clicks, 2);
+    let o = obs.lock().unwrap();
+    assert_eq!(o.activate_calls, 0);
+    assert_eq!(o.refocus_attempts, 0);
+}
+
+#[test]
+fn physical_input_during_start_grace_window_does_not_falsely_pause() {
+    let engine = Engine::new();
+    let (backend, obs) = FakeInput::new();
+    {
+        let mut o = obs.lock().unwrap();
+        o.mouse_foreground = true;
+        o.focus = FocusStatus::Focused;
+    }
+    let mut pb = fast_playback();
+    pb.pause_on_input = true;
+    pb.focus.auto_focus_on_start = true;
+    engine
+        .start(
+            vec![click_step("Click", 10.0, 10.0, 2, 5, 5)],
+            pb,
+            Box::new(backend),
+        )
+        .unwrap();
+    // Simulate Start button release right as engine starts
+    engine.pause_for_input();
+    wait_until(|| !engine.snapshot().state.active());
+    let snap = engine.snapshot();
+    assert_eq!(snap.state, State::Completed);
+    assert_eq!(snap.logical_clicks, 2);
 }
