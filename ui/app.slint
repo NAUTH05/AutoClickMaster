@@ -1,181 +1,369 @@
-import { Button, LineEdit, TextEdit, ComboBox, CheckBox, SpinBox, ScrollView, Palette } from "std-widgets.slint";
-
-component Caption inherits Text { font-size: 12px; color: Palette.foreground; opacity: 0.65; }
-component Nav inherits Rectangle {
-    in property <string> label;
-    in property <bool> active;
-    callback clicked;
-    height: 42px; border-radius: 7px;
-    background: active ? #4779e833 : touch.has-hover ? #88888818 : transparent;
-    Text { text: root.label; x: 16px; vertical-alignment: center; color: root.active ? #74a1ff : Palette.foreground; font-size: 14px; }
-    touch := TouchArea { clicked => { root.clicked(); } }
-}
-export component AppWindow inherits Window {
-    title: "AUTO_CLICK"; preferred-width: 1180px; preferred-height: 820px; min-width: 1000px; min-height: 720px;
-    background: Palette.background; default-font-family: "Segoe UI"; default-font-size: 14px;
-    in-out property <bool> light;
-    init => { Palette.color-scheme = ColorScheme.dark; }
-    changed light => { Palette.color-scheme = light ? ColorScheme.light : ColorScheme.dark; }
-    in-out property <int> page: 0;
-    in property <string> status: "Idle";
-    in property <string> metrics;
-    in property <string> diagnostic;
-    in property <string> compatibility: "Untested";
-    in property <string> notice: "Select a target, add actions, then press F6.";
-    in property <bool> busy;
-    in property <bool> recording;
-    in property <string> record-info;
-    in property <[string]> targets;
-    in-out property <int> target-index: -1;
-    in property <[string]> profiles;
-    in-out property <int> profile-index;
-    in-out property <string> profile-name;
-    in-out property <string> description;
-    in property <[string]> rows;
-    in-out property <int> selected: -1;
-    in-out property <int> source;
-    in-out property <int> mouse-backend;
-    in-out property <int> key-backend: 1;
-    in-out property <string> speed: "1.0";
-    in-out property <int> loops: 1;
-    in-out property <int> loop-delay: 250;
-    in-out property <int> countdown: 3000;
-    in-out property <int> minimum: 5;
-    in-out property <int> max-rate: 200;
-    in-out property <bool> restore;
-    in-out property <bool> pause-input;
-    in-out property <bool> close-tray;
-    in-out property <bool> start-hidden;
-    in-out property <string> log-level: "info";
-    in-out property <string> hotkey-text;
-    in-out property <int> record-mode;
-    in-out property <int> record-scope;
-    in-out property <bool> record-move;
-    in-out property <string> action-name: "Click point";
-    in-out property <int> action-kind;
-    in-out property <string> key: "E";
-    in-out property <string> point-x: "100";
-    in-out property <string> point-y: "150";
-    in-out property <int> coord: 1;
-    in-out property <int> button;
-    in-out property <int> count: 1;
-    in-out property <int> hold: 50;
-    in-out property <int> interval: 100;
-    in-out property <int> before;
-    in-out property <int> after;
-    in-out property <bool> action-enabled: true;
-    in-out property <bool> bind-target;
-    in-out property <string> json;
-    in-out property <string> search;
-    in-out property <int> sort;
-    callback command(string);
-    callback navigate(int);
-    callback select-row(int);
-    callback select-target(int);
-    callback select-profile(int);
+import {Desk, Cmd, Theme, Draft, Row, Card} from "state.slint";
+export {Desk, Cmd, Draft, Row, Card}
+import {Panel,Btn,Label,Small,Heading,Glyph,Space,Badge} from "components/base.slint";
+import {Dialogs} from "components/dialogs.slint";
+import {Workspace} from "pages/workspace.slint";
+import {Library} from "pages/library.slint";
+import {SettingsPage} from "pages/settings.slint";
+import {Palette,ComboBox} from "std-widgets.slint";
+component TargetBar inherits Panel {
+    height: Desk.short ? 46px : 56px;
     HorizontalLayout {
-        padding: 0px; spacing: 0px;
-        Rectangle { width: 200px; background: root.light ? #f0f2f7 : #141821;
-            VerticalLayout { padding: 16px; spacing: 6px;
-                Text { text: "AUTO_CLICK"; color: Palette.foreground; font-size: 21px; font-weight: 700; height: 45px; }
-                Caption { text: "WINDOWS AUTOMATION"; height: 28px; }
-                for label[i] in ["Dashboard", "Macro Recorder", "Auto Clicker", "Keyboard Macro", "Macro Library", "Settings", "Diagnostics"]: Nav {
-                    label: label; active: root.page == i; clicked => {root.page = i; root.navigate(i);}
-                }
-                Rectangle { vertical-stretch: 1; background: transparent; }
-                Caption { text: "LOCAL BY DESIGN\nF8  ·  stop automation"; wrap: word-wrap; height: 44px; }
-                Button { text: "Hide to tray"; clicked => {root.command("hide");} }
+        padding-left: 11px;
+        padding-right: 11px;
+        padding-top: Desk.short ? 6px : 11px;
+        padding-bottom: Desk.short ? 6px : 11px;
+        spacing: 9px;
+        Btn {
+            icon: "";
+            flat: true;
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.modal=5;
+                Desk.send(Cmd.refresh);
             }
         }
-        VerticalLayout { padding: 24px; spacing: 14px;
-            HorizontalLayout {
-                Text { text: ["Dashboard", "Macro Recorder", "Auto Clicker", "Keyboard Macro", "Macro Library", "Settings", "Diagnostics"][root.page]; color: Palette.foreground; font-size: 26px; font-weight: 600; }
-                Rectangle { horizontal-stretch: 1; background: transparent; }
-                Text { text: root.recording ? "● RECORDING" : root.status; color: root.recording ? #fa6a6a : #74a1ff; vertical-alignment: center; }
-            }
-            HorizontalLayout {
-                Caption { text: "TARGET"; vertical-alignment: center; }
-                ComboBox { model: root.targets; current-index <=> root.target-index; horizontal-stretch: 1; selected(value) => {root.select-target(self.current-index);} }
-                Button { text: "Refresh"; clicked => {root.command("refresh");} }
-            }
-            if root.page == 0: VerticalLayout { spacing: 14px;
-                Rectangle { background: root.light ? #e5eafa : #202a40; border-radius: 10px; height: 125px;
-                    VerticalLayout { padding: 20px; Text { text: "Ready when you are."; color: Palette.foreground; font-size: 24px; font-weight: 600; } Text {text: root.metrics; color: Palette.foreground;} Caption {text: "Select a profile and input method. F6 starts after the countdown.";} }
+        Rectangle {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                Label {
+                    text: Desk.target;
+                    font-weight: 600;
+                    color: tap.has-hover ? Theme.accent : Theme.ink;
                 }
-                HorizontalLayout { Caption {text: "ACTIVE PROFILE";vertical-alignment:center;} ComboBox {model:root.profiles;current-index <=> root.profile-index;horizontal-stretch:1;selected(value)=>{root.select-profile(self.current-index);}} }
-                HorizontalLayout { Caption {text:"Run sequence";vertical-alignment:center;} ComboBox {model:["Click points", "Keyboard / custom sequence", "Recorded timeline"];current-index <=> root.source;horizontal-stretch:1;} }
-                HorizontalLayout { Caption {text:"Mouse backend";vertical-alignment:center;} ComboBox {model:["Background messages", "Foreground SendInput"];current-index <=> root.mouse-backend;} Caption {text:"Keyboard backend";vertical-alignment:center;} ComboBox {model:["Background messages", "Foreground SendInput"];current-index <=> root.key-backend;} }
-                HorizontalLayout { Caption {text:"Speed ×";vertical-alignment:center;} LineEdit {text <=> root.speed;preferred-width:70px;} Caption {text:"Loops (0 = continuous)";vertical-alignment:center;} SpinBox {value <=> root.loops;minimum:0;maximum:1000000;} Caption {text:"Loop delay ms";vertical-alignment:center;} SpinBox {value <=> root.loop-delay;minimum:0;maximum:86400000;} }
-                HorizontalLayout { Caption {text:"Countdown ms";vertical-alignment:center;} SpinBox {value <=> root.countdown;minimum:0;maximum:3600000;} CheckBox {text:"Restore cursor if untouched";checked <=> root.restore;} CheckBox {text:"Pause on physical input";checked <=> root.pause-input;} }
-                Caption {text: "Background input: " + root.compatibility;wrap:word-wrap;}
-                Caption {text: "Foreground mode requires the target to be focused when the countdown ends.\nMoving/resizing a target updates coordinate mapping; layout changes may invalidate saved positions.";wrap:word-wrap;}
-                Rectangle {vertical-stretch:1;background:transparent;}
-            }
-            if root.page == 1: VerticalLayout { spacing: 12px;
-                HorizontalLayout { ComboBox {model:["Mouse + keyboard", "Mouse only", "Keyboard only"];current-index <=> root.record-mode;} ComboBox {model:["Selected target only", "Global — explicitly enabled"];current-index <=> root.record-scope;} CheckBox {text:"Capture movement";checked <=> root.record-move;} }
-                Caption {text:"Recording begins only on your command. All captured events stay on this computer.";wrap:word-wrap;}
-                HorizontalLayout {Button {text:root.recording ? "Stop & keep recording · F5" : "Start recording · F5";clicked=>{root.command("record");}} Text {text:root.record-info;color:Palette.foreground;vertical-alignment:center;} Button {text:"Clear timeline";enabled:!root.recording;clicked=>{root.command("clear-recording");}}}
-                ScrollView {vertical-stretch:1;VerticalLayout {spacing:4px;for row[i] in root.rows: Rectangle {height:38px;background: i==root.selected ? #4779e833 : transparent; Text {text:row;color:Palette.foreground;overflow:elide;vertical-alignment:center;}TouchArea {clicked=>{root.selected=i;root.select-row(i);}}}}}
-                HorizontalLayout {Button {text:"Play recorded timeline";clicked=>{root.source=2;root.command("start");}} Button {text:"Copy to macro builder";clicked=>{root.command("copy-recording");}} Button {text:"Save profile";clicked=>{root.command("save");}}}
-            }
-            if root.page == 2 || root.page == 3: HorizontalLayout {spacing:16px;
-                VerticalLayout {horizontal-stretch:1;spacing:8px;
-                    Caption {text:root.page==2 ? "CLICK POINTS · ordered from top to bottom" : "ACTION SEQUENCE · select a row to edit";}
-                    ScrollView {vertical-stretch:1;VerticalLayout {spacing:4px;for row[i] in root.rows: Rectangle {height:48px;border-radius:5px;background:i==root.selected ? #4779e833 : root.light ? #f0f2f7 : #20242d;Text {x:10px;text:row;color:Palette.foreground;overflow:elide;vertical-alignment:center;font-size:12px;}TouchArea {clicked=>{root.selected=i;root.select-row(i);}}}}}
-                    HorizontalLayout {Button {text:"Duplicate";clicked=>{root.command("duplicate-action");}} Button {text:"Delete";clicked=>{root.command("delete-action");}} Button {text:"On / off";clicked=>{root.command("toggle-action");}}}
-                    HorizontalLayout {Button {text:"↑";clicked=>{root.command("up");}} Button {text:"↓";clicked=>{root.command("down");}} Button {text:"Test selected";clicked=>{root.command("test-action");}}}
-                    HorizontalLayout {Button {text:"Run this sequence";clicked=>{root.source=root.page==2 ? 0 : 1;root.command("start");}} if root.page==3: Button {text:"Group in repeat";clicked=>{root.command("group");}}}
-                }
-                VerticalLayout {preferred-width:360px;spacing:8px;
-                    LineEdit {text <=> root.action-name;placeholder-text:"Action name";}
-                    ComboBox {model:["Mouse click", "Press key", "Release key", "Tap / hold key", "Key combination", "Wait", "Mouse move", "Button hold", "Button release", "Scroll", "Stop macro"];current-index <=> root.action-kind;}
-                    HorizontalLayout {LineEdit {text <=> root.key;placeholder-text:"E or CTRL+E (combo)";horizontal-stretch:1;} Button {text:"Capture key";clicked=>{root.command("capture-key");}}}
-                    HorizontalLayout {Caption {text:"X";vertical-alignment:center;}LineEdit {text <=> root.point-x;}Caption {text:"Y";vertical-alignment:center;}LineEdit {text <=> root.point-y;}}
-                    ComboBox {model:["Screen pixels (physical)", "Window client pixels", "Normalized 0–1"];current-index <=> root.coord;}
-                    HorizontalLayout {Button {text:"Pick on screen";clicked=>{root.command("pick");}} Button {text:"Capture now · F9";clicked=>{root.command("capture");}}}
-                    HorizontalLayout {Caption {text:"Button";vertical-alignment:center;}ComboBox {model:["Left", "Right", "Middle"];current-index <=> root.button;}Caption {text:"Count";vertical-alignment:center;}SpinBox {value <=> root.count;minimum:1;maximum:100000;}}
-                    HorizontalLayout {Caption {text:"Hold / wait ms";vertical-alignment:center;}SpinBox {value <=> root.hold;minimum:0;maximum:86400000;}Caption {text:"Interval ms";vertical-alignment:center;}SpinBox {value <=> root.interval;minimum:0;maximum:86400000;}}
-                    HorizontalLayout {Caption {text:"Before ms";vertical-alignment:center;}SpinBox {value <=> root.before;minimum:0;maximum:86400000;}Caption {text:"After ms";vertical-alignment:center;}SpinBox {value <=> root.after;minimum:0;maximum:86400000;}}
-                    CheckBox {text:"Action enabled";checked <=> root.action-enabled;}
-                    CheckBox {text:"Bind action to selected target";checked <=> root.bind-target;}
-                    HorizontalLayout {Button {text:"Add new";clicked=>{root.command("add-action");}} Button {text:"Apply to selected";clicked=>{root.command("edit-action");}}}
-                    Caption {text:"Advanced action JSON · nested repeat groups / scroll deltas";wrap:word-wrap;}
-                    TextEdit {text <=> root.json;preferred-height:125px;}
-                    Button {text:"Apply action JSON";clicked=>{root.command("apply-json");}}
+                Small {
+                    text: Desk.target-state;
+                    color: Desk.connected ? Theme.good : Theme.muted;
                 }
             }
-            if root.page == 4: VerticalLayout {spacing:12px;
-                HorizontalLayout {LineEdit {text <=> root.search;placeholder-text:"Search profiles";edited=>{root.command("search");}} ComboBox {model:["Name A–Z", "Recently modified"];current-index <=> root.sort;selected(value)=>{root.command("search");}}}
-                ComboBox {model:root.profiles;current-index <=> root.profile-index;selected(value)=>{root.select-profile(self.current-index);}}
-                LineEdit {text <=> root.profile-name;placeholder-text:"Profile name";}
-                TextEdit {text <=> root.description;preferred-height:130px;}
-                HorizontalLayout {Button {text:"New profile";clicked=>{root.command("new-profile");}}Button {text:"Save / rename";clicked=>{root.command("save");}}Button {text:"Duplicate";clicked=>{root.command("duplicate-profile");}}Button {text:"Delete";clicked=>{root.command("delete-profile");}}}
-                HorizontalLayout {Button {text:"Import JSON";clicked=>{root.command("import");}}Button {text:"Export JSON";clicked=>{root.command("export");}}}
-                Caption {text:"Changes are saved locally. Imports are validated before becoming profiles.";}
-                Rectangle {vertical-stretch:1;background:transparent;}
+            tap := TouchArea {
+                mouse-cursor: pointer;
+                enabled: !Desk.locked;
+                clicked=> {
+                    Desk.modal=5;
+                    Desk.send(Cmd.refresh);
+                }
             }
-            if root.page == 5: VerticalLayout {spacing:12px;
-                CheckBox {text:"Light theme";checked <=> root.light;}
-                CheckBox {text:"Close to system tray (workers remain under hotkey control)";checked <=> root.close-tray;}
-                CheckBox {text:"Start hidden when launched manually";checked <=> root.start-hidden;}
-                Caption {text:"Hotkeys, in order: record; start; pause; stop; capture position; emergency stop.\nSeparate six bindings with semicolons. Example: F5;F6;F7;F8;F9;CTRL+SHIFT+ESC";wrap:word-wrap;}
-                LineEdit {text <=> root.hotkey-text;}
-                HorizontalLayout {Caption {text:"Minimum input interval ms";vertical-alignment:center;}SpinBox {value <=> root.minimum;minimum:1;maximum:60000;}Caption {text:"Maximum events / sec";vertical-alignment:center;}SpinBox {value <=> root.max-rate;minimum:1;maximum:1000;}}
-                HorizontalLayout {Caption {text:"Log level (restart required)";vertical-alignment:center;}LineEdit {text <=> root.log-level;}}
-                Button {text:"Apply & save settings";clicked=>{root.command("settings");}}
-                Caption {text:"No Windows autostart or automatic playback. Input is never suppressed.\nCtrl+Shift+Escape is also checked by the keyboard hook when Windows reserves that hotkey.";wrap:word-wrap;}
-                Rectangle {vertical-stretch:1;background:transparent;}
-            }
-            if root.page == 6: VerticalLayout {spacing:12px;
-                Text {text:root.diagnostic;color:Palette.foreground;wrap:word-wrap;vertical-stretch:1;}
-                Caption {text:"BACKGROUND COMPATIBILITY · " + root.compatibility;wrap:word-wrap;}
-                HorizontalLayout {Button {text:"Open input test window";clicked=>{root.command("receiver");}}Button {text:"Probe background mouse";clicked=>{root.command("probe-mouse");}}Button {text:"Probe background keyboard";clicked=>{root.command("probe-key");}}}
-                Caption {text:"A probe sends one click at the editor point, or taps the editor key (default E). API delivery alone is unverified.\nFor other applications, observe their response and report it below. No fallback happens automatically.";wrap:word-wrap;}
-                HorizontalLayout {Button {text:"Observed response";clicked=>{root.command("observed");}}Button {text:"No response / unsupported";clicked=>{root.command("unsupported");}}Button {text:"Use foreground explicitly";clicked=>{root.command("foreground");}}}
-            }
-            Rectangle {height:1px;background:root.light ? #dddddd : #343a47;}
-            HorizontalLayout {Button {text:"Start · F6";enabled:!root.busy&&!root.recording;primary:true;clicked=>{root.command("start");}}Button {text:"Pause / resume · F7";clicked=>{root.command("pause");}}Button {text:"Stop · F8";clicked=>{root.command("stop");}}Rectangle {horizontal-stretch:1;background:transparent;} Caption {text:root.metrics;vertical-alignment:center;}}
-            Text {text:root.notice;color:root.light ? #384b70 : #b4c4e3;wrap:word-wrap;font-size:12px;min-height:32px;max-height:56px;}
         }
+        if !Desk.narrow: Small {
+            text: "Input mode";
+        }
+        ComboBox {
+            width: Desk.narrow ? 134px : 170px;
+            model: ["Foreground","Background","Custom"];
+            current-index: Desk.key-mode!=Desk.mouse-mode ? 2 : Desk.mouse-mode;
+            enabled: !Desk.locked;
+            selected(v)=> {
+                if(self.current-index<2) {
+                    Desk.mouse-mode=self.current-index;
+                    Desk.key-mode=self.current-index;
+                    Desk.send(Cmd.change);
+                }
+                else {
+                    self.current-index=Desk.key-mode!=Desk.mouse-mode ? 2 : Desk.mouse-mode;
+                    Desk.modal=6;
+                }
+            }
+        }
+        Btn {
+            text: Desk.mouse-mode+Desk.key-mode>0 ? "Compatibility" : "Options";
+            active: Desk.mouse-mode+Desk.key-mode>0;
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.modal=6;
+            }
+        }
+    }
+}
+
+component Controls inherits HorizontalLayout {
+    spacing: 7px;
+    height: 58px;
+    padding-top: 12px;
+    padding-bottom: 12px;
+    Btn {
+        icon: "";
+        primary: true;
+        text: Desk.mini ? "Start" : "Start   "+Desk.keys[1];
+        enabled: !Desk.locked && Desk.modal==0;
+        clicked=> {
+            Desk.send(Cmd.start);
+        }
+    }
+    Btn {
+        icon: Desk.paused ? "" : "";
+        text: Desk.narrow && !Desk.mini ? "" : (Desk.paused ? "Resume" : "Pause");
+        accessible-label: Desk.paused ? "Resume" : "Pause";
+        enabled: Desk.busy || Desk.recording;
+        clicked=> {
+            Desk.send(Cmd.pause);
+        }
+    }
+    Btn {
+        icon: "";
+        text: Desk.mini ? "Stop" : "Stop  "+Desk.keys[3];
+        danger: true;
+        enabled: Desk.locked;
+        clicked=> {
+            Desk.send(Cmd.stop);
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        spacing: 2px;
+        Label {
+            text: Desk.source-title + (Desk.current=="" ? "" : "   •   "+Desk.current);
+            font-weight: 600;
+        }
+        Small {
+            text: Desk.metrics;
+        }
+    }
+    Badge {
+        text: Desk.status;
+        ink: Desk.recording || Desk.status=="Error" ? Theme.danger : Desk.paused ? Theme.accent : Theme.good;
+    }
+    Btn {
+        text: Desk.narrow ? "SOS" : "Emergency stop";
+        danger: true;
+        clicked=> {
+            Desk.send(Cmd.emergency);
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "AutoClickMaster";
+    preferred-width: 1060px;
+    preferred-height: 760px;
+    min-width: Desk.mini ? 545px : 720px;
+    min-height: Desk.mini ? 142px : 490px;
+    always-on-top: Desk.mini;
+    property <bool> short: self.height<630px;
+    default-font-family: "Segoe UI";
+    default-font-size: 13px;
+    background: Theme.canvas;
+    property <bool> narrow: self.width<925px;
+    property <bool> light: Desk.light;
+    changed short=> { Desk.short=short; }
+    init=> {
+        Desk.short=short;
+        Desk.narrow=narrow;
+        Palette.color-scheme=light ? ColorScheme.light : ColorScheme.dark;
+    }
+    changed narrow=> {
+        Desk.narrow=narrow;
+    }
+    changed light=> {
+        Palette.color-scheme=light ? ColorScheme.light : ColorScheme.dark;
+    }
+    Timer {
+        interval: Desk.locked ? 130ms : 1100ms;
+        running: true;
+        triggered=> {
+            Desk.send(Cmd.tick);
+        }
+    }
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-bottom: 5px;
+        if Desk.mini: HorizontalLayout {
+            padding-top: 5px;
+            spacing: 8px;
+            vertical-stretch: 1;
+            Label { text: Desk.profile-name+"   •   "+Desk.target; horizontal-stretch: 1; }
+            Btn { text: "Expand"; clicked=>{Desk.send(Cmd.compact);} }
+        }
+        if !Desk.mini && !root.short: HorizontalLayout {
+            height: 60px;
+            padding-top: 13px;
+            padding-bottom: 13px;
+            spacing: 10px;
+            Rectangle {
+                background: Theme.brand;
+                border-radius: 9px;
+                height: 32px;
+                width: 32px;
+                Image {
+                    source: @image-url("cursor.svg");
+                    width: 23px;
+                    height: 23px;
+                }
+            }
+            Heading {
+                text: "AutoClickMaster";
+                font-size: 16px;
+            }
+            Space {
+            }
+            Small {
+                text: "PROFILE";
+                font-size: 11px;
+            }
+            Btn {
+                text: Desk.profile-name;
+                icon: "";
+                flat: true;
+                max-width: Desk.narrow ? 165px : 230px;
+                clicked=> {
+                    Desk.num(Cmd.navigate,2);
+                }
+            }
+            Btn {
+                icon: "";
+                text: "Save";
+                enabled: !Desk.locked;
+                clicked=> {
+                    Desk.send(Cmd.save);
+                }
+            }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+        if !Desk.mini: HorizontalLayout {
+            padding-top: root.short ? 7px : 15px;
+            padding-bottom: root.short ? 5px : 12px;
+            spacing: 16px;
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: root.narrow ? 47px : 152px;
+                spacing: 6px;
+                for name[i] in ["Quick Click","Macro Studio","Library","Settings"]: Btn {
+                    icon: ["","","",""][i];
+                    text: root.narrow ? "" : name;
+                    left: !root.narrow;
+                    active: Desk.page==i;
+                    flat: true;
+                    height: 41px;
+                    horizontal-stretch: 1;
+                    accessible-label: name;
+                    clicked=> {
+                        Desk.num(Cmd.navigate,i);
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                }
+                Btn {
+                    icon: "";
+                    text: root.narrow ? "" : "Compact";
+                    flat: true;
+                    left: !root.narrow;
+                    accessible-label: "Compact controls";
+                    clicked=> {Desk.send(Cmd.compact);}
+                }
+                Btn {
+                    icon: "";
+                    text: root.narrow ? "" : "Hide to tray";
+                    flat: true;
+                    left: !root.narrow;
+                    clicked=> {
+                        Desk.send(Cmd.hide);
+                    }
+                }
+            }
+            VerticalLayout {
+                spacing: root.short ? 5px : 11px;
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    height: root.short ? 34px : 40px;
+                    spacing: 8px;
+                    Label {
+                        text: ["Quick Click","Macro Studio","Library","Settings"][Desk.page];
+                        font-weight: 600;
+                        font-size: 22px;
+                        horizontal-stretch: 1;
+                    }
+                    if root.short: Btn {
+                        text: Desk.profile-name;
+                        max-width: 170px;
+                        flat: true;
+                        clicked=>{Desk.num(Cmd.navigate,2);}
+                    }
+                    if root.short: Btn {
+                        icon: "";
+                        accessible-label: "Save";
+                        enabled: !Desk.locked;
+                        clicked=>{Desk.send(Cmd.save);}
+                    }
+                    if Desk.page==1: Btn {
+                        icon: "";
+                        text: Desk.recording ? "Finish recording" : "Record   "+Desk.keys[0];
+                        danger: true;
+                        enabled: Desk.recording || (!Desk.locked && !Desk.reviewing);
+                        clicked=> {
+                            Desk.send(Cmd.record);
+                        }
+                    }
+                    if Desk.page>1 && !root.short: Small {
+                        text: Desk.target+"   •   "+Desk.target-state;
+                        max-width: 360px;
+                    }
+                }
+                if Desk.page<2: TargetBar {
+                }
+                if !root.short && Desk.page<2 && (Desk.mouse-mode==1 || Desk.key-mode==1): Small {
+                    text: Desk.compatibility;
+                    max-height: 32px;
+                    wrap: word-wrap;
+                    color: Theme.accent;
+                }
+                if Desk.page<2: Workspace {
+                    vertical-stretch: 1;
+                }
+                if Desk.page==2: Library {
+                    vertical-stretch: 1;
+                }
+                if Desk.page==3: SettingsPage {
+                    vertical-stretch: 1;
+                }
+            }
+        }
+        if (Desk.error!="" || Desk.toast!="") && Desk.modal==0: HorizontalLayout {
+            height: 36px;
+            spacing: 6px;
+            Label {
+                text: Desk.error!="" ? Desk.error : Desk.toast;
+                color: Desk.error!="" ? Theme.danger : Theme.accent;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+            if Desk.error!="" && !Desk.locked: Btn {
+                text: "Reset edit";
+                height: 30px;
+                clicked=> {
+                    Desk.send(Cmd.revert);
+                }
+            }
+            Btn {
+                icon: "";
+                flat: true;
+                height: 30px;
+                clicked=> {
+                    Desk.error="";
+                    Desk.toast="";
+                }
+            }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+        Controls {
+        }
+    }
+    if Desk.modal>0: Dialogs {
+        y: 0px;
+        height: parent.height - 64px;
     }
 }

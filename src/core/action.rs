@@ -32,6 +32,7 @@ pub enum Coordinates {
     Screen,
     Client,
     Normalized,
+    Cursor,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum Button {
@@ -52,6 +53,7 @@ impl Position {
             return Err("Invalid position or empty client area".into());
         }
         let (x, y) = match self.mode {
+            Coordinates::Cursor => return Err("Resolve live cursor before mapping".into()),
             Coordinates::Screen => (self.x - f64::from(origin.0), self.y - f64::from(origin.1)),
             Coordinates::Client => (self.x, self.y),
             Coordinates::Normalized => (
@@ -59,7 +61,7 @@ impl Position {
                 self.y * f64::from(size.1 - 1),
             ),
         };
-        if x < 0.0 || y < 0.0 || x >= f64::from(size.0) || y >= f64::from(size.1) {
+        if x < 0.0 || y < 0.0 || x.round() >= f64::from(size.0) || y.round() >= f64::from(size.1) {
             return Err("Point is outside the selected target client area".into());
         }
         Ok((x.round() as i32, y.round() as i32))
@@ -83,6 +85,13 @@ impl Key {
 pub fn parse_key(text: &str) -> AppResult<Key> {
     let t = text.trim().to_uppercase();
     let vk = match t.as_str() {
+        "LCTRL" => 0xa2,
+        "RCTRL" => 0xa3,
+        "LSHIFT" => 0xa0,
+        "RSHIFT" => 0xa1,
+        "LALT" => 0xa4,
+        "RALT" => 0xa5,
+        "CAPSLOCK" => 0x14,
         "SPACE" => 0x20,
         "ENTER" => 0x0d,
         "TAB" => 9,
@@ -119,7 +128,7 @@ pub fn parse_key(text: &str) -> AppResult<Key> {
     Ok(Key {
         vk,
         scan: 0,
-        extended: matches!(vk, 0x21..=0x28 | 0x2d | 0x2e),
+        extended: matches!(vk, 0x21..=0x28 | 0x2d | 0x2e | 0xa3 | 0xa5),
     })
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -245,6 +254,10 @@ pub struct Profile {
     pub mouse_backend: Backend,
     pub keyboard_backend: Backend,
     pub playback: Playback,
+    #[serde(default)]
+    pub single: Option<Step>,
+    #[serde(default)]
+    pub favorite: bool,
     pub points: Vec<Step>,
     pub actions: Vec<Step>,
     pub recording: Vec<Step>,
@@ -253,7 +266,7 @@ pub struct Profile {
     pub hotkeys: Vec<String>,
 }
 pub fn default_hotkeys() -> Vec<String> {
-    ["F5", "F6", "F7", "F8", "F9", "CTRL+SHIFT+ESC"]
+    ["F5", "F6", "F7", "F8", "F9", "CTRL+SHIFT+ESC", "SHIFT+F5"]
         .map(str::to_string)
         .to_vec()
 }
@@ -267,9 +280,11 @@ impl Default for Profile {
             created: now(),
             modified: now(),
             target: TargetIdentity::default(),
-            mouse_backend: Backend::Background,
+            mouse_backend: Backend::Foreground,
             keyboard_backend: Backend::Foreground,
             playback: Playback::default(),
+            single: None,
+            favorite: false,
             points: vec![],
             actions: vec![],
             recording: vec![],
@@ -283,6 +298,7 @@ impl Profile {
         match self.source {
             1 => &self.actions,
             2 => &self.recording,
+            3 => self.single.as_slice(),
             _ => &self.points,
         }
     }
@@ -296,8 +312,8 @@ impl Profile {
         if self.name.is_empty()
             || self.name.len() > 256
             || self.description.len() > 16384
-            || self.source > 2
-            || self.hotkeys.len() != 6
+            || self.source > 3
+            || !(6..=7).contains(&self.hotkeys.len())
             || self.hotkeys.iter().any(|k| k.len() > 128)
         {
             return Err("Invalid profile metadata".into());
@@ -314,13 +330,18 @@ impl Profile {
             return Err("Invalid playback settings".into());
         }
         let mut total = 0;
-        for steps in [&self.points, &self.actions, &self.recording] {
+        for steps in [
+            self.points.as_slice(),
+            &self.actions,
+            &self.recording,
+            self.single.as_slice(),
+        ] {
             validate_steps(steps, 0, &mut total, forbidden)?;
         }
         Ok(())
     }
 }
-fn validate_steps(
+pub fn validate_steps(
     steps: &[Step],
     depth: usize,
     total: &mut usize,
@@ -420,4 +441,97 @@ fn duration(ms: u64) -> AppResult<()> {
     } else {
         Ok(())
     }
+}
+
+pub fn key_name(key: Key) -> String {
+    match key.vk {
+        0x30..=0x39 | 0x41..=0x5a => (key.vk as u8 as char).to_string(),
+        0x70..=0x87 => format!("F{}", key.vk - 0x6f),
+        vk => [
+            "Space",
+            "Enter",
+            "Tab",
+            "Esc",
+            "Shift",
+            "Ctrl",
+            "Alt",
+            "Left",
+            "Up",
+            "Right",
+            "Down",
+            "Backspace",
+            "Delete",
+            "Home",
+            "End",
+            "Insert",
+            "PageUp",
+            "PageDown",
+            "LCtrl",
+            "RCtrl",
+            "LShift",
+            "RShift",
+            "LAlt",
+            "RAlt",
+            "CapsLock",
+        ]
+        .into_iter()
+        .find(|s| parse_key(s).is_ok_and(|k| k.vk == vk))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("0x{vk:X}")),
+    }
+}
+impl Profile {
+    pub fn fresh() -> Self {
+        let mut p = Self {
+            source: 3,
+            single: Some(default_click(Coordinates::Cursor)),
+            ..Self::default()
+        };
+        p.playback.loop_delay_ms = 100;
+        p
+    }
+    pub fn prepare(&mut self) {
+        if self.hotkeys.len() == 6 {
+            let used: Vec<_> = self
+                .hotkeys
+                .iter()
+                .filter_map(|s| crate::platform::parse_hotkey(s).ok())
+                .collect();
+            for n in (5..=11).chain(1..5) {
+                let k = format!("SHIFT+F{n}");
+                if !used.contains(&crate::platform::parse_hotkey(&k).unwrap()) {
+                    self.hotkeys.push(k);
+                    break;
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        fn unique(steps: &mut [Step], seen: &mut std::collections::HashSet<String>) {
+            for s in steps {
+                if s.id.is_empty() || !seen.insert(s.id.clone()) {
+                    s.id = id();
+                    seen.insert(s.id.clone());
+                }
+                if let Action::Repeat { actions, .. } = &mut s.action {
+                    unique(actions, seen);
+                }
+            }
+        }
+        for steps in [&mut self.points, &mut self.actions, &mut self.recording] {
+            unique(steps, &mut seen);
+        }
+        unique(self.single.as_mut_slice(), &mut seen);
+    }
+}
+pub fn default_click(mode: Coordinates) -> Step {
+    Step::new(
+        "Click",
+        Action::Click {
+            position: Position { x: 0., y: 0., mode },
+            button: Button::Left,
+            count: 1,
+            hold_ms: 30,
+            interval_ms: 100,
+        },
+    )
 }

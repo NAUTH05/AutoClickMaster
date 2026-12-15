@@ -27,6 +27,9 @@ impl State {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub state: State,
+    preparing: bool,
+    pub current: String,
+    pub current_name: String,
     pub actions: u64,
     pub cycles: u64,
     pub elapsed: Duration,
@@ -37,6 +40,9 @@ impl Default for Snapshot {
     fn default() -> Self {
         Self {
             state: State::Idle,
+            preparing: false,
+            current: String::new(),
+            current_name: String::new(),
             actions: 0,
             cycles: 0,
             elapsed: Duration::ZERO,
@@ -101,7 +107,13 @@ impl Engine {
         if d.state.active() {
             return Err("Stop playback before recording".into());
         }
-        d.state = if on { State::Recording } else { State::Idle };
+        if on && d.state == State::Recording {
+            return Err("Recording already started".into());
+        }
+        *d = Snapshot {
+            state: if on { State::Recording } else { State::Idle },
+            ..Default::default()
+        };
         Ok(())
     }
     pub fn start(
@@ -110,30 +122,34 @@ impl Engine {
         settings: Playback,
         backend: Box<dyn InputBackend>,
     ) -> AppResult<()> {
-        let mut p = Profile {
-            points: steps.clone(),
+        Profile {
             playback: settings.clone(),
             ..Profile::default()
-        };
-        p.source = 0;
-        p.validate(&[])?;
+        }
+        .validate(&[])?;
+        validate_steps(&steps, 0, &mut 0, &[])?;
         if !steps.iter().any(|s| s.enabled) {
             return Err("Add or enable an action first".into());
         }
         let mut slot = self.worker.lock().unwrap();
         {
-            let d = self.shared.data.lock().unwrap();
+            let mut d = self.shared.data.lock().unwrap();
             if d.state.active() || d.state == State::Recording {
                 return Err("Another job is active".into());
             }
+            // Publish the reservation before recording can acquire the lock.
+            *d = Snapshot {
+                state: State::Preparing,
+                preparing: true,
+                ..Snapshot::default()
+            };
         }
-        if let Some(w) = slot.take() {
-            w.join().map_err(|_| "Previous worker panicked")?;
+        if let Some(w) = slot.take()
+            && w.join().is_err()
+        {
+            self.shared.data.lock().unwrap().state = State::Error;
+            return Err("Previous worker panicked".into());
         }
-        *self.shared.data.lock().unwrap() = Snapshot {
-            state: State::Preparing,
-            ..Snapshot::default()
-        };
         let shared = self.shared.clone();
         *slot = Some(thread::spawn(move || {
             let mut runner = Runner {
@@ -168,7 +184,13 @@ impl Engine {
         let mut d = self.shared.data.lock().unwrap();
         match d.state {
             State::Running | State::Preparing => d.state = State::Paused,
-            State::Paused => d.state = State::Running,
+            State::Paused => {
+                d.state = if d.preparing {
+                    State::Preparing
+                } else {
+                    State::Running
+                }
+            }
             _ => {}
         }
         self.shared.wake.notify_all();
@@ -224,8 +246,10 @@ impl Runner {
             return Err("Cancelled".into());
         }
         if d.state == State::Paused {
-            self.backend.pause();
             let start = Instant::now();
+            drop(d);
+            self.backend.pause();
+            d = self.shared.data.lock().unwrap();
             while d.state == State::Paused {
                 d = self.shared.wake.wait(d).unwrap();
             }
@@ -300,7 +324,10 @@ impl Runner {
             if d.state == State::Stopping {
                 return Err("Cancelled".into());
             }
-            d.state = State::Running;
+            d.preparing = false;
+            if d.state != State::Paused {
+                d.state = State::Running;
+            }
         }
         let mut cycle = 0;
         loop {
@@ -312,12 +339,23 @@ impl Runner {
             if self.settings.repeats != 0 && cycle >= u64::from(self.settings.repeats) {
                 break;
             }
-            self.wait(self.settings.loop_delay_ms, false)?;
+            self.wait(
+                self.settings
+                    .loop_delay_ms
+                    .max(u64::from(self.last_emit.is_none())),
+                false,
+            )?;
         }
         Ok(())
     }
     fn sequence(&mut self, steps: &[Step]) -> AppResult<bool> {
         for s in steps.iter().filter(|s| s.enabled) {
+            self.checkpoint()?;
+            {
+                let mut d = self.shared.data.lock().unwrap();
+                d.current.clone_from(&s.id);
+                d.current_name.clone_from(&s.name);
+            }
             self.backend.select_target(s.target.as_ref())?;
             self.wait(s.before_ms, true)?;
             match &s.action {
@@ -371,6 +409,7 @@ impl Runner {
                     actions,
                 } => {
                     for i in 0..*count {
+                        self.checkpoint()?;
                         if !self.sequence(actions)? {
                             return Ok(false);
                         }

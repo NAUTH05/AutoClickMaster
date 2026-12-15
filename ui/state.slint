@@ -1,0 +1,114 @@
+export enum Cmd {
+    tick, events, compact, navigate, mode, apply, revert, choose, mark, fold, drag, add, duplicate, remove, toggle, up, down, group, ungroup, copy, paste, undo, redo, trim, no-moves, no-idle, test, save,
+    start, pause, stop, emergency, record, discard, merge, pick, preview, pick-window, key, cancel-key, shortcut, reset-key, select-target, refresh, target-search, probe, verdict, receiver, hide,
+    create, clone-profile, delete-profile, select-profile, open-profile, run-profile, favorite, search, import-file, export-file, change, raw, load-raw, confirm, dismiss
+}
+
+export struct Row { uid:string, title:string, detail:string, timing:string, glyph:string, level:int, active:bool, group:bool, folded:bool, marked:bool, category:int }
+export struct Card { icon:image, uid:string, title:string, detail:string, meta:string, badge:string, star:bool }
+export struct Draft {uid:string, kind:int, name:string, key:string, x:string, y:string, coord:int, button:int, count:string, hold:string, interval:string, before:string, after:string, vertical:string, horizontal:string, bound:bool, active:bool}
+export global Desk {
+    pure callback matches(string,string)->bool;
+    callback dispatch(Cmd,string,int);
+    public function send(c: Cmd) {
+        self.dispatch(c,"",0);
+    }
+    public function num(c: Cmd,n: int) {
+        self.dispatch(c,"",n);
+    }
+    public function item(c: Cmd,s: string) {
+        self.dispatch(c,s,0);
+    }
+    in-out property <int> page;
+    in-out property <int> source;
+    in-out property <bool> narrow;
+    in-out property <bool> mini;
+    in-out property <bool> short;
+    in-out property <bool> light;
+    in-out property <bool> inspector: true;
+    in-out property <bool> run-options;
+    in-out property <bool> record-options;
+    in-out property <int> modal;
+    in-out property <string> confirm-text;
+    in-out property <string> error;
+    in-out property <string> toast;
+    in-out property <string> status: "Idle";
+    in-out property <string> metrics;
+    in-out property <string> current;
+    in-out property <string> current-id;
+    in-out property <string> source-title;
+    in-out property <bool> busy;
+    in-out property <bool> recording;
+    in-out property <bool> paused;
+    in-out property <bool> working;
+    in-out property <bool> reviewing;
+    in-out property <bool> has-recording;
+    in-out property <string> profile-id;
+    in-out property <string> profile-name;
+    in-out property <string> description;
+    in-out property <[Row]> rows;
+    in-out property <Draft> draft;
+    in-out property <string> raw;
+    in-out property <bool> can-undo;
+    in-out property <bool> can-redo;
+    in-out property <bool> can-paste;
+    in-out property <int> insertion;
+    in-out property <string> filter;
+    in-out property <[Card]> profiles;
+    in-out property <string> search;
+    in-out property <int> sort;
+    in-out property <[Card]> targets;
+    in-out property <string> target-search;
+    in-out property <string> target;
+    in-out property <string> target-state;
+    in-out property <bool> connected;
+    in-out property <int> mouse-mode;
+    in-out property <int> key-mode;
+    in-out property <string> compatibility;
+    in-out property <bool> pending;
+    in-out property <string> probe-key: "E";
+    in-out property <string> probe-x: "100";
+    in-out property <string> probe-y: "150";
+    in-out property <string> speed;
+    in-out property <string> repeats;
+    in-out property <bool> continuous;
+    in-out property <string> delay;
+    in-out property <string> countdown;
+    in-out property <bool> restore;
+    in-out property <bool> pause-input;
+    in-out property <int> record-mode;
+    in-out property <int> record-scope;
+    in-out property <bool> record-move;
+    in-out property <bool> record-delay;
+    in-out property <bool> close-tray;
+    in-out property <bool> start-hidden;
+    in-out property <string> minimum;
+    in-out property <string> max-rate;
+    in-out property <string> log-level;
+    in-out property <string> diagnostic;
+    in-out property <[string]> keys;
+    in-out property <[string]> conflicts;
+    in-out property <int> capturing: -1;
+    in-out property <bool> locked: busy || recording || working;
+    in-out property <bool> studio: source == 1 || source == 2;
+}
+
+export global Theme {
+    out property <color> canvas: Desk.light ? #f6f7fb : #101217;
+    out property <color> panel: Desk.light ? #ffffff : #1c2029;
+    out property <color> raised: Desk.light ? #e9edf7 : #292f3d;
+    out property <color> border: Desk.light ? #d8deea : #303643;
+    out property <color> ink: Desk.light ? #182035 : #eff1f8;
+    out property <color> muted: Desk.light ? #54617b : #a5afc3;
+    out property <color> accent: Desk.light ? #3859ca : #adbeff;
+    out property <color> active: Desk.light ? #dfe6ff : #25314e;
+    out property <color> brand: #506beb;
+    out property <color> good: Desk.light ? #0a7045 : #5addaa;
+    out property <color> danger: Desk.light ? #b6273a : #ff949c;
+    out property <color> warning: Desk.light ? #ffe7eb : #40262e;
+    out property <length> gap: 8px;
+    out property <length> radius: 8px;
+    out property <length> control: 34px;
+    out property <length> body: 13px;
+    out property <duration> transition: 80ms;
+}

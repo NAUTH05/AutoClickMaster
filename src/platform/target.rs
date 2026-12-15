@@ -18,6 +18,7 @@ pub struct Target {
     pub minimized: bool,
     pub size: (i32, i32),
     pub dpi: u32,
+    pub icon: Option<std::sync::Arc<[u8]>>,
 }
 impl Target {
     pub fn hwnd(&self) -> HWND {
@@ -62,6 +63,18 @@ impl Target {
     }
     pub fn point(&self, p: &Position) -> AppResult<((i32, i32), (i32, i32))> {
         let (origin, size) = self.geometry()?;
+        let live;
+        let p = if p.mode == Coordinates::Cursor {
+            let (x, y) = cursor()?;
+            live = Position {
+                x: x.into(),
+                y: y.into(),
+                mode: Coordinates::Screen,
+            };
+            &live
+        } else {
+            p
+        };
         let c = p.client(origin, size)?;
         Ok((c, (c.0 + origin.0, c.1 + origin.1)))
     }
@@ -95,6 +108,7 @@ impl Target {
         };
         let c = p.client(o, s)?;
         Ok(match mode {
+            Coordinates::Cursor => return Err("Choose a fixed coordinate system first".into()),
             Coordinates::Screen => p,
             Coordinates::Client => Position {
                 x: f64::from(c.0),
@@ -149,6 +163,7 @@ pub fn targets() -> Vec<Target> {
                         minimized: IsIconic(h).as_bool(),
                         size: (r.right, r.bottom),
                         dpi: GetDpiForWindow(h),
+                        icon: class_icon(h),
                     });
                 }
             }
@@ -161,6 +176,48 @@ pub fn targets() -> Vec<Target> {
     }
     list.sort_by_key(|w| w.title.to_lowercase());
     list
+}
+/// Copy the borrowed window-class icon on the enumeration worker. Never send a
+/// synchronous WM_GETICON request to a potentially hung third-party application.
+fn class_icon(hwnd: HWND) -> Option<std::sync::Arc<[u8]>> {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let raw = [GCLP_HICONSM, GCLP_HICON]
+            .into_iter()
+            .map(|n| GetClassLongPtrW(hwnd, n))
+            .find(|h| *h != 0)?;
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = 32;
+        info.bmiHeader.biHeight = -32;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
+        let old = SelectObject(dc, bmp.into());
+        // The top-down 32-bit DIB owns 32 x 32 BGRA pixels until DeleteObject.
+        std::ptr::write_bytes(bits.cast::<u8>(), 0, 4096);
+        let ok = DrawIconEx(dc, 0, 0, HICON(raw as *mut _), 32, 32, 0, None, DI_NORMAL).is_ok();
+        let _ = GdiFlush();
+        let mut rgba = std::slice::from_raw_parts(bits.cast::<u8>(), 4096).to_vec();
+        SelectObject(dc, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        if !ok || rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+            return None;
+        }
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        Some(rgba.into())
+    }
 }
 pub fn cursor() -> AppResult<(i32, i32)> {
     let mut p = POINT::default();
@@ -221,5 +278,24 @@ fn cpu_time() -> u64 {
         let _ = GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut c, &mut d);
         ((u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime))
             + ((u64::from(d.dwHighDateTime) << 32) | u64::from(d.dwLowDateTime))
+    }
+}
+
+pub fn own_foreground() -> bool {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        pid == std::process::id()
+    }
+}
+pub fn window_at(x: i32, y: i32) -> isize {
+    unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT).0 as isize }
+}
+pub fn on_monitor(x: i32, y: i32) -> bool {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL)
+            .0
+            .is_null()
     }
 }

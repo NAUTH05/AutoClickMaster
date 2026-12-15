@@ -1,0 +1,18 @@
+{
+  "active_cpu_percent": 0.10415459931479004,
+  "active_seconds": 10,
+  "active_working_set_mib": 7.265625,
+  "cycles": 99,
+  "engine_error": "",
+  "idle_cpu_percent": 0.0,
+  "idle_seconds": 5,
+  "idle_working_set_mib": 7.14453125,
+  "inputs": 198,
+  "kind": "Win32 background engine + benchmark harness (no Slint UI)",
+  "max_schedule_late_ms": 7.0685,
+  "receiver_counters": [
+    198,
+    0
+  ],
+  "stop_join_ms": 9.3382
+}

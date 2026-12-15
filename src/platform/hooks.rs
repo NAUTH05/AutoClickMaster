@@ -27,6 +27,33 @@ const PICK: u32 = WM_APP + 2;
 const TRAY: u32 = WM_APP + 3;
 static SHARED: OnceLock<Arc<HookShared>> = OnceLock::new();
 static PHYSICAL: AtomicU64 = AtomicU64::new(0);
+// A physical press that overlaps playback keeps ownership until its real release.
+static HELD: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+pub fn physical_down(vk: u16) -> bool {
+    let held = |n: u16| {
+        HELD.get(n as usize)
+            .is_some_and(|v| v.load(Ordering::Acquire))
+    };
+    held(vk)
+        || match vk {
+            0x10 => held(0xa0) || held(0xa1),
+            0x11 => held(0xa2) || held(0xa3),
+            0x12 => held(0xa4) || held(0xa5),
+            _ => false,
+        }
+}
+pub fn button_vk(b: Button) -> u16 {
+    match b {
+        Button::Left => 1,
+        Button::Right => 2,
+        Button::Middle => 4,
+    }
+}
+fn reserved_keys(keys: &[String]) -> Vec<u16> {
+    keys.iter()
+        .filter_map(|x| parse_hotkey(x).ok().map(|(_, vk)| vk))
+        .collect()
+}
 pub fn physical_generation() -> u64 {
     PHYSICAL.load(Ordering::Relaxed)
 }
@@ -34,7 +61,9 @@ pub fn physical_generation() -> u64 {
 pub enum HostEvent {
     Command(usize),
     Captured(i32, i32),
-    KeyCaptured(Key),
+    KeyCaptured(Key, String),
+    PickEnded,
+    WindowPicked(isize),
     Warning(String),
     Restore,
     Exit,
@@ -43,13 +72,19 @@ pub struct RecordingSession {
     pub recorder: Recorder,
     pub target: Option<Target>,
 }
+type PickerState = (String, usize, Vec<(i32, i32)>);
 struct HookShared {
     engine: Arc<Engine>,
     sender: SyncSender<HostEvent>,
     hotkeys: Mutex<Vec<String>>,
+    reserved: Mutex<Vec<u16>>,
     pub recording: Mutex<Option<RecordingSession>>,
     pause_input: AtomicBool,
     capture_key: AtomicBool,
+    pub wake: Box<dyn Fn() + Send + Sync>,
+    profile: Mutex<String>,
+    picker: Mutex<PickerState>,
+    tray: AtomicBool,
     thread: AtomicU32,
 }
 pub struct HookHost {
@@ -58,11 +93,20 @@ pub struct HookHost {
     worker: Option<JoinHandle<()>>,
 }
 impl HookHost {
-    pub fn start(engine: Arc<Engine>, hotkeys: Vec<String>) -> AppResult<Self> {
+    pub fn start(
+        engine: Arc<Engine>,
+        hotkeys: Vec<String>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> AppResult<Self> {
         let (tx, rx) = mpsc::sync_channel(256);
         let shared = Arc::new(HookShared {
             engine,
+            wake: Box::new(wake),
+            profile: Mutex::default(),
+            picker: Mutex::default(),
+            tray: AtomicBool::new(false),
             sender: tx,
+            reserved: Mutex::new(reserved_keys(&hotkeys)),
             hotkeys: Mutex::new(hotkeys),
             recording: Mutex::new(None),
             pause_input: AtomicBool::new(false),
@@ -86,6 +130,7 @@ impl HookHost {
         for key in &keys {
             parse_hotkey(key)?;
         }
+        *self.shared.reserved.lock().unwrap() = reserved_keys(&keys);
         *self.shared.hotkeys.lock().unwrap() = keys;
         unsafe {
             PostThreadMessageW(
@@ -132,7 +177,7 @@ impl HookHost {
         self.shared.recording.lock().unwrap().as_ref().map(|s| {
             (
                 s.recorder.steps.len(),
-                s.recorder.started.elapsed().as_secs(),
+                s.recorder.elapsed(),
                 s.recorder.overflow,
             )
         })
@@ -143,7 +188,28 @@ impl HookHost {
     pub fn capture_key(&self) {
         self.shared.capture_key.store(true, Ordering::Relaxed);
     }
-    pub fn pick(&self) {
+    pub fn cancel_capture(&self) {
+        self.shared.capture_key.store(false, Ordering::Release)
+    }
+    pub fn tray_available(&self) -> bool {
+        self.shared.tray.load(Ordering::Acquire)
+    }
+    pub fn profile(&self, name: &str) {
+        self.shared
+            .profile
+            .lock()
+            .unwrap()
+            .clone_from(&name.to_owned())
+    }
+    pub fn pause_recording(&self) -> bool {
+        if let Some(session) = self.shared.recording.lock().unwrap().as_mut() {
+            session.recorder.toggle_pause(Instant::now());
+            return session.recorder.paused();
+        }
+        false
+    }
+    pub fn pick(&self, label: String, kind: usize, points: Vec<(i32, i32)>) {
+        *self.shared.picker.lock().unwrap() = (label, kind, points);
         unsafe {
             let _ = PostThreadMessageW(
                 self.shared.thread.load(Ordering::Acquire),
@@ -189,8 +255,10 @@ pub fn parse_hotkey(text: &str) -> AppResult<(HOT_KEY_MODIFIERS, u16)> {
     Ok((mods, key.ok_or("Hotkey needs a key")?))
 }
 fn notify(event: HostEvent) {
-    if let Some(s) = SHARED.get() {
-        let _ = s.sender.try_send(event);
+    if let Some(s) = SHARED.get()
+        && s.sender.try_send(event).is_ok()
+    {
+        (s.wake)();
     }
 }
 fn record(input: Input) {
@@ -200,6 +268,12 @@ fn record(input: Input) {
     if let Ok(mut guard) = s.recording.try_lock()
         && let Some(session) = guard.as_mut()
     {
+        if session.recorder.paused() {
+            return;
+        }
+        if session.recorder.options.scope == RecordScope::Global && super::own_foreground() {
+            return;
+        }
         if session.recorder.options.scope == RecordScope::Target {
             let Some(t) = &session.target else {
                 return;
@@ -244,13 +318,10 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     extended: k.flags.0 & LLKHF_EXTENDED.0 != 0,
                 };
                 if let Some(s) = SHARED.get() {
-                    let forbidden = s
-                        .hotkeys
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter_map(|x| parse_hotkey(x).ok())
-                        .any(|(_, vk)| u32::from(vk) == k.vkCode);
+                    if let Some(v) = HELD.get(key.vk as usize) {
+                        v.store(down, Ordering::Release);
+                    }
+                    let forbidden = s.reserved.lock().unwrap().contains(&key.vk);
                     if down
                         && k.vkCode == 0x1b
                         && GetAsyncKeyState(0x11) < 0
@@ -259,8 +330,26 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                         s.engine.stop();
                         notify(HostEvent::Command(5));
                     }
-                    if down && s.capture_key.swap(false, Ordering::Relaxed) {
-                        notify(HostEvent::KeyCaptured(key));
+                    if down
+                        && !matches!(key.vk,0x10..=0x12|0xa0..=0xa5|0x5b|0x5c)
+                        && s.capture_key.load(Ordering::Acquire)
+                        && super::own_foreground()
+                        && s.capture_key.swap(false, Ordering::AcqRel)
+                    {
+                        let mut name = String::new();
+                        for (vk, prefix) in [
+                            (0x11, "Ctrl+"),
+                            (0x10, "Shift+"),
+                            (0x12, "Alt+"),
+                            (0x5b, "Win+"),
+                        ] {
+                            if GetAsyncKeyState(vk) < 0 {
+                                name.push_str(prefix)
+                            }
+                        }
+                        name.push_str(&key_name(key));
+                        notify(HostEvent::KeyCaptured(key, name));
+                        return LRESULT(1);
                     }
                     if !forbidden {
                         physical();
@@ -296,6 +385,9 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                     _ => None,
                 };
                 if let Some(i) = input {
+                    if let Input::Button(b, down, _) = &i {
+                        HELD[button_vk(*b) as usize].store(*down, Ordering::Release);
+                    }
                     record(i);
                 }
             }
@@ -305,7 +397,7 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 }
 unsafe fn registrations(s: &HookShared) {
     unsafe {
-        for i in 0..6 {
+        for i in 0..7 {
             let _ = UnregisterHotKey(None, i);
         }
         for (i, text) in s.hotkeys.lock().unwrap().iter().enumerate() {
@@ -370,13 +462,14 @@ unsafe fn host_loop(s: Arc<HookShared>, ready: SyncSender<AppResult<()>>) {
             hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
             ..Default::default()
         };
-        for (i, ch) in "AUTO_CLICK — F8 stops automation"
-            .encode_utf16()
-            .enumerate()
-        {
+        for (i, ch) in "AutoClickMaster".encode_utf16().enumerate() {
             icon.szTip[i] = ch;
         }
-        if !Shell_NotifyIconW(NIM_ADD, &icon).as_bool() {
+        s.tray.store(
+            Shell_NotifyIconW(NIM_ADD, &icon).as_bool(),
+            Ordering::Release,
+        );
+        if !s.tray.load(Ordering::Acquire) {
             notify(HostEvent::Warning(
                 "System tray is unavailable; close-to-tray should remain disabled".into(),
             ));
@@ -392,7 +485,11 @@ unsafe fn host_loop(s: Arc<HookShared>, ready: SyncSender<AppResult<()>>) {
                         s.engine.stop();
                     }
                     if id == 2 {
-                        s.engine.pause_resume();
+                        if s.engine.snapshot().state == crate::core::engine::State::Recording {
+                            notify(HostEvent::Command(2));
+                        } else {
+                            s.engine.pause_resume();
+                        }
                     }
                     if id == 4 {
                         if let Ok((x, y)) = cursor() {
@@ -412,7 +509,7 @@ unsafe fn host_loop(s: Arc<HookShared>, ready: SyncSender<AppResult<()>>) {
         }
         let _ = s.engine.recording(false);
         s.engine.stop();
-        for i in 0..6 {
+        for i in 0..7 {
             let _ = UnregisterHotKey(None, i);
         }
         let _ = UnhookWindowsHookEx(kh);
@@ -430,8 +527,17 @@ unsafe extern "system" fn tray_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 WM_LBUTTONDBLCLK => notify(HostEvent::Restore),
                 WM_RBUTTONUP => {
                     if let Ok(menu) = CreatePopupMenu() {
+                        if let Some(s) = SHARED.get() {
+                            let label = wide(&s.profile.lock().unwrap());
+                            let _ = AppendMenuW(
+                                menu,
+                                MF_STRING | MF_GRAYED,
+                                100,
+                                PCWSTR(label.as_ptr()),
+                            );
+                        }
                         for (id, name) in [
-                            (101, "Restore"),
+                            (101, "Open AutoClickMaster"),
                             (102, "Start"),
                             (103, "Pause / resume"),
                             (104, "Stop"),
@@ -448,12 +554,19 @@ unsafe extern "system" fn tray_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                                 102 => notify(HostEvent::Command(1)),
                                 103 => {
                                     if let Some(s) = SHARED.get() {
-                                        s.engine.pause_resume();
+                                        if s.engine.snapshot().state
+                                            == crate::core::engine::State::Recording
+                                        {
+                                            notify(HostEvent::Command(2))
+                                        } else {
+                                            s.engine.pause_resume();
+                                        }
                                     }
                                 }
                                 104 => {
                                     if let Some(s) = SHARED.get() {
                                         s.engine.stop();
+                                        notify(HostEvent::Command(3));
                                     }
                                 }
                                 105 => notify(HostEvent::Exit),
@@ -495,19 +608,88 @@ unsafe fn show_picker(instance: Option<HINSTANCE>) {
             instance,
             None,
         ) {
-            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 80, LWA_ALPHA);
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 125, LWA_ALPHA);
             let _ = SetForegroundWindow(h);
-            SetTimer(Some(h), 1, 15000, None);
+            SetTimer(Some(h), 1, 90000, None);
+        } else {
+            notify(HostEvent::PickEnded);
+            notify(HostEvent::Warning("Cannot open the desktop picker".into()));
         }
     }
 }
 unsafe extern "system" fn picker_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_LBUTTONUP => {
-                if let Ok((x, y)) = cursor() {
-                    notify(HostEvent::Captured(x, y));
+            WM_MOUSEMOVE => {
+                let _ = InvalidateRect(Some(h), None, true);
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                if let Some(s) = SHARED.get()
+                    && let Ok((x, y)) = cursor()
+                {
+                    let (label, kind, points) = &*s.picker.lock().unwrap();
+                    let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    let mut rect = RECT::default();
+                    let _ = GetClientRect(h, &mut rect);
+                    let dx = (x - left + 18).min(rect.right - 440).max(0);
+                    let dy = (y - top + 24).min(rect.bottom - 68).max(0);
+                    SetBkColor(dc, COLORREF(0x653114));
+                    SetTextColor(dc, COLORREF(0xffffff));
+                    let line = format!("  {label}    X {x}   Y {y}  ");
+                    let _ = TextOutW(
+                        dc,
+                        dx,
+                        dy,
+                        &line.encode_utf16().take(66).collect::<Vec<_>>(),
+                    );
+                    let help = match kind {
+                        1 => "  Click to add points    Enter to finish    Esc to close  ",
+                        2 => "  Click a window to select    Esc to cancel  ",
+                        3 => "  Preview    Esc to close  ",
+                        _ => "  Click to select    Esc to cancel  ",
+                    };
+                    let _ = TextOutW(dc, dx, dy + 20, &help.encode_utf16().collect::<Vec<_>>());
+                    for (i, (px, py)) in points.iter().enumerate() {
+                        let _ = TextOutW(
+                            dc,
+                            *px - left - 7,
+                            *py - top - 9,
+                            &format!(" {} ", i + 1).encode_utf16().collect::<Vec<_>>(),
+                        );
+                    }
                 }
+                let _ = EndPaint(h, &ps);
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                if let Some(s) = SHARED.get()
+                    && let Ok((x, y)) = cursor()
+                {
+                    let kind = s.picker.lock().unwrap().1;
+                    if kind == 2 {
+                        let _ = ShowWindow(h, SW_HIDE);
+                        notify(HostEvent::WindowPicked(super::window_at(x, y)));
+                    } else if kind != 3 {
+                        notify(HostEvent::Captured(x, y));
+                    }
+                    if kind == 1 {
+                        s.picker.lock().unwrap().2.push((x, y));
+                        let _ = InvalidateRect(Some(h), None, true);
+                        return LRESULT(0);
+                    }
+                }
+                let _ = DestroyWindow(h);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                notify(HostEvent::PickEnded);
+                LRESULT(0)
+            }
+            WM_KEYDOWN if w.0 == 13 => {
                 let _ = DestroyWindow(h);
                 LRESULT(0)
             }
@@ -515,6 +697,7 @@ unsafe extern "system" fn picker_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 let _ = DestroyWindow(h);
                 LRESULT(0)
             }
+            WM_KILLFOCUS if !IsWindowVisible(h).as_bool() => LRESULT(0),
             WM_TIMER | WM_KILLFOCUS => {
                 let _ = DestroyWindow(h);
                 LRESULT(0)

@@ -1,0 +1,176 @@
+import {Desk,Theme,Cmd} from "../state.slint";
+import {Label,Heading,Small,Panel,Space,Btn,Field,Badge} from "../components/base.slint";
+import {ListView,LineEdit,ComboBox} from "std-widgets.slint";
+export component Library inherits VerticalLayout {
+    spacing: 11px;
+    HorizontalLayout {
+        spacing: 8px;
+        LineEdit {
+            placeholder-text: "Search macros or targets";
+            text <=> Desk.search;
+            horizontal-stretch: 1;
+            edited=> {
+                Desk.send(Cmd.search);
+            }
+        }
+        ComboBox {
+            width: 148px;
+            model: ["Latest first","Name A–Z","Favorites"];
+            current-index <=> Desk.sort;
+            selected(v)=> {
+                Desk.send(Cmd.search);
+            }
+        }
+        Btn {
+            text: "Import";
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.send(Cmd.import-file);
+            }
+        }
+        Btn {
+            text: "New profile";
+            primary: true;
+            icon: "";
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.send(Cmd.create);
+            }
+        }
+    }
+    if Desk.profiles.length==0: Label {
+        text: "No matches. Try another name or filter.";
+        horizontal-alignment: center;
+        vertical-stretch: 1;
+    }
+    if Desk.profiles.length>0: ListView {
+        vertical-stretch: 1;
+        horizontal-scrollbar-policy: always-off;
+        for item in Desk.profiles: Rectangle {
+            height: 83px;
+            Panel {
+                height: 76px;
+                width: parent.width - 6px;
+                background: Desk.profile-id==item.uid ? Theme.active : Theme.panel;
+                TouchArea {
+                    enabled: !Desk.locked;
+                    clicked=> {
+                        Desk.item(Cmd.select-profile,item.uid);
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 14px;
+                    padding-bottom: 14px;
+                    spacing: 10px;
+                    Btn {
+                        flat: true;
+                        icon: item.star ? "" : "";
+                        enabled: !Desk.locked;
+                        clicked=> {
+                            Desk.item(Cmd.favorite,item.uid);
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 3px;
+                        Label {
+                            text: item.title;
+                            font-weight: 600;
+                        }
+                        Small {
+                            text: item.detail;
+                        }
+                        Small {
+                            text: item.meta;
+                        }
+                    }
+                    if !Desk.narrow: Badge {
+                        ink: Theme.accent;
+                        text: item.badge;
+                    }
+                    Btn {
+                        text: "Open";
+                        enabled: !Desk.locked;
+                        clicked=> {
+                            Desk.item(Cmd.open-profile,item.uid);
+                        }
+                    }
+                    Btn {
+                        icon: "";
+                        text: "Run";
+                        enabled: !Desk.locked;
+                        clicked=> {
+                            Desk.item(Cmd.run-profile,item.uid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Panel {
+        VerticalLayout {
+            padding: 12px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Field {
+                    title: "Profile name";
+                    value: Desk.profile-name;
+                    edited(v)=> {
+                        Desk.profile-name=v;
+                    }
+                }
+                Field {
+                    title: "Description";
+                    value: Desk.description;
+                    edited(v)=> {
+                        Desk.description=v;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Btn {
+                    text: "Save";
+                    primary: true;
+                    enabled: !Desk.locked;
+                    clicked=> {
+                        Desk.send(Cmd.save);
+                    }
+                }
+                Btn {
+                    text: "Duplicate";
+                    enabled: !Desk.locked;
+                    clicked=> {
+                        Desk.send(Cmd.clone-profile);
+                    }
+                }
+                Btn {
+                    text: "Export";
+                    enabled: !Desk.locked;
+                    clicked=> {
+                        Desk.send(Cmd.export-file);
+                    }
+                }
+                Btn {
+                    text: "Open in Studio";
+                    enabled: !Desk.locked;
+                    clicked=> { Desk.num(Cmd.mode,1); }
+                }
+                Space {
+                }
+                Btn {
+                    text: "Delete profile";
+                    danger: true;
+                    enabled: !Desk.locked;
+                    clicked=> {
+                        Desk.send(Cmd.delete-profile);
+                    }
+                }
+            }
+        }
+    }
+}

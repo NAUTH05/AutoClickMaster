@@ -1,0 +1,404 @@
+import { Desk, Cmd, Theme, Row } from "../state.slint";
+import {Btn,Panel,Label,Glyph,Small,Heading,Space,Badge} from "../components/base.slint";
+import {Inspector,PlaybackOptions} from "../components/inspector.slint";
+import {ListView,CheckBox,ComboBox} from "std-widgets.slint";
+component ActionRow inherits Rectangle {
+    in property <Row> data;
+    in property <int> number;
+    height: 60px;
+    property <bool> selected: data.uid==Desk.draft.uid;
+    property <bool> playing: Desk.current-id==data.uid && Desk.busy;
+    Rectangle {
+        height: 54px;
+        x: min(root.data.level*16px,64px);
+        width: parent.width - self.x - 5px;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: root.playing ? Theme.good : root.selected || root.data.marked ? #627fc9 : Theme.border;
+        background: drag.pressed ? Theme.brand : root.selected || root.data.marked ? Theme.active : hit.has-hover ? Theme.raised : Theme.panel;
+        hit := TouchArea {
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.item(Cmd.choose,root.data.uid);
+                keys.focus();
+            }
+            pointer-event(e)=> {
+                if(e.button==PointerEventButton.right && e.kind==PointerEventKind.down) {
+                    Desk.item(Cmd.choose,root.data.uid);
+                    Desk.modal=2;
+                }
+            }
+        }
+        keys := FocusScope {
+            key-pressed(e)=> {
+                if(e.text==Key.UpArrow) {
+                    Desk.send(Cmd.up);
+                    return accept;
+                }
+                if(e.text==Key.DownArrow) {
+                    Desk.send(Cmd.down);
+                    return accept;
+                }
+                if(e.text==Key.Delete) {
+                    Desk.send(Cmd.remove);
+                    return accept;
+                }
+                if(e.modifiers.control && e.text=="c") {
+                    Desk.send(Cmd.copy);
+                    return accept;
+                }
+                if(e.modifiers.control && e.text=="v") {
+                    Desk.send(Cmd.paste);
+                    return accept;
+                }
+                if(e.modifiers.control && e.text=="z") {
+                    Desk.send(Cmd.undo);
+                    return accept;
+                }
+                if(e.modifiers.control && e.text=="y") {
+                    Desk.send(Cmd.redo);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+        HorizontalLayout {
+            padding-left: 7px;
+            padding-right: 7px;
+            padding-top: 10px;
+            padding-bottom: 8px;
+            spacing: 7px;
+            alignment: stretch;
+            Rectangle {
+                width: 16px;
+                Glyph {
+                    text: "";
+                    color: Theme.muted;
+                    font-size: 13px;
+                }
+                drag := TouchArea {
+                    mouse-cursor: grab;
+                    enabled: !Desk.locked;
+                    pointer-event(e)=> {
+                        if(e.kind==PointerEventKind.up) {
+                            Desk.dispatch(Cmd.drag,root.data.uid,round((self.mouse-y - self.pressed-y)/60px));
+                        }
+                    }
+                }
+            }
+            Small {
+                width: 22px;
+                text: root.number;
+                color: root.playing ? Theme.good : Theme.muted;
+                horizontal-alignment: center;
+            }
+            Rectangle {
+                width: 32px;
+                height: 32px;
+                border-radius: 7px;
+                background: Theme.raised;
+                Glyph {
+                    text: root.data.group ? (root.data.folded ? "" : "") : root.data.glyph;
+                    color: root.data.category==1 ? #b299f9 : root.data.category==2 ? #e8b372 : Theme.accent;
+                }
+                if root.data.group: TouchArea {
+                    clicked=> {
+                        Desk.item(Cmd.fold,root.data.uid);
+                    }
+                }
+            }
+            VerticalLayout {
+                spacing: 1px;
+                alignment: center;
+                horizontal-stretch: 1;
+                opacity: root.data.active ? 1 : 0.55;
+                Label {
+                    text: root.data.title;
+                    font-weight: 600;
+                    height: 20px;
+                }
+                Small {
+                    text: root.data.detail;
+                    height: 18px;
+                }
+            }
+            Small {
+                text: root.data.active ? root.data.timing : "Disabled";
+                color: root.playing ? Theme.good : Theme.muted;
+                max-width: 100px;
+            }
+            Btn {
+                flat: true;
+                icon: root.data.marked || root.selected ? "" : "";
+                enabled: !Desk.locked;
+                clicked=> {
+                    Desk.item(Cmd.mark,root.data.uid);
+                }
+            }
+            Btn {
+                flat: true;
+                icon: "";
+                enabled: !Desk.locked;
+                clicked=> {
+                    Desk.item(Cmd.choose,root.data.uid);
+                    Desk.modal=2;
+                }
+            }
+        }
+    }
+}
+
+component Timeline inherits VerticalLayout {
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 5px;
+        height: 34px;
+        Heading {
+            text: Desk.studio ? "Sequence" : "Click points";
+        }
+        Small {
+            text: Desk.rows.length;
+        }
+        Space {
+        }
+        Btn {
+            icon: "";
+            enabled: Desk.can-undo && !Desk.locked;
+            flat: true;
+            clicked=> {
+                Desk.send(Cmd.undo);
+            }
+        }
+        Btn {
+            icon: "";
+            enabled: Desk.can-redo && !Desk.locked;
+            flat: true;
+            clicked=> {
+                Desk.send(Cmd.redo);
+            }
+        }
+        if !Desk.studio: Btn {
+            text: "Pick multiple";
+            icon: "";
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.num(Cmd.pick,1);
+            }
+        }
+        Btn {
+            icon: "";
+            text: Desk.studio ? "Add action" : "Add point";
+            active: true;
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.insertion=0;
+                if(Desk.studio) {
+                    Desk.modal=1;
+                }
+                else {
+                    Desk.num(Cmd.add,0);
+                }
+            }
+        }
+    }
+    if Desk.rows.length==0: Panel {
+        vertical-stretch: 1;
+        VerticalLayout {
+            alignment: center;
+            spacing: 10px;
+            Glyph {
+                text: Desk.studio ? "" : "";
+                font-size: 29px;
+                color: Theme.accent;
+                height: 42px;
+            }
+            Heading {
+                text: Desk.studio ? "Create your first action" : "Pick your first point";
+                horizontal-alignment: center;
+                height: 24px;
+            }
+            Small {
+                text: Desk.studio ? "Record a sequence or add a mouse, keyboard or timing action." : "Click several positions, then press Enter. You can also capture with " + Desk.keys[4] + ".";
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: center;
+                Btn {
+                    primary: true;
+                    text: Desk.studio ? "Add action" : "Pick positions";
+                    enabled: !Desk.locked;
+                    clicked=> {
+                        if(Desk.studio) {
+                            Desk.insertion=0;
+                            Desk.modal=1;
+                        }
+                        else {
+                            Desk.num(Cmd.pick,1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if Desk.rows.length>0: ListView {
+        vertical-stretch: 1;
+        horizontal-scrollbar-policy: always-off;
+        for row[i] in Desk.rows: ActionRow {
+            data: row;
+            number: i+1;
+        }
+    }
+    if Desk.rows.length>0: HorizontalLayout {
+        height: 34px;
+        spacing: 5px;
+        Btn {
+            icon: "";
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.send(Cmd.up);
+            }
+        }
+        Btn {
+            icon: "";
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.send(Cmd.down);
+            }
+        }
+        Btn {
+            text: "Duplicate";
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.send(Cmd.duplicate);
+            }
+        }
+        if Desk.studio: Btn {
+            text: "Group";
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.send(Cmd.group);
+            }
+        }
+        if !Desk.studio: Btn {
+            text: "Preview";
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.send(Cmd.preview);
+            }
+        }
+        Btn {
+            icon: "";
+            danger: true;
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.send(Cmd.remove);
+            }
+        }
+        Space {
+        }
+        Btn {
+            text: "Tools";
+            icon: "";
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.modal=2;
+            }
+        }
+    }
+}
+
+export component Workspace inherits VerticalLayout {
+    spacing: Desk.short ? 5px : 11px;
+    HorizontalLayout {
+        spacing: 6px;
+        height: 34px;
+        for tab[i] in (Desk.studio ? ["Sequence","Recording"] : ["Single point","Multi point"]): Btn {
+            text: tab;
+            active: Desk.studio ? Desk.source==i+1 : Desk.source==(i==0 ? 3 : 0);
+            enabled: !Desk.locked && !Desk.reviewing;
+            clicked=> {
+                Desk.num(Cmd.mode,Desk.studio ? i+1 : (i==0 ? 3 : 0));
+            }
+        }
+        if Desk.source==2 && Desk.has-recording: Btn {
+            text: Desk.reviewing ? "Keep take" : "Use recording";
+            active: true;
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.modal=3;
+            }
+        }
+        Space {
+        }
+        if Desk.narrow && Desk.source!=3 && Desk.inspector && Desk.draft.uid!="": Btn {
+            text: "Back to list";
+            clicked=> {
+                Desk.inspector=false;
+                Desk.run-options=false;
+            }
+        }
+        if Desk.studio: Btn {
+            icon: "";
+            text: Desk.narrow ? "" : "Recording options";
+            active: Desk.record-options;
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.record-options=!Desk.record-options;
+            }
+        }
+        if Desk.source!=3: Btn {
+            icon: "";
+            text: "Playback";
+            active: Desk.run-options;
+            clicked=> {
+                Desk.run-options=!Desk.run-options;
+            }
+        }
+    }
+    if Desk.studio && Desk.record-options: HorizontalLayout {
+        spacing: 5px;
+        ComboBox {
+            model: ["Selected window","Global input"];
+            current-index <=> Desk.record-scope;
+            enabled: !Desk.locked;
+        }
+        ComboBox {
+            model: ["Mouse + keyboard","Mouse only","Keyboard only"];
+            current-index <=> Desk.record-mode;
+            enabled: !Desk.locked;
+        }
+        CheckBox {
+            text: "Movement";
+            checked <=> Desk.record-move;
+            enabled: !Desk.locked;
+        }
+        CheckBox {
+            text: "3 s delay";
+            checked <=> Desk.record-delay;
+            enabled: !Desk.locked;
+        }
+    }
+    HorizontalLayout {
+        spacing: 13px;
+        vertical-stretch: 1;
+        if Desk.source==3: Inspector {
+            horizontal-stretch: 1;
+        }
+        if Desk.source!=3 && !(Desk.narrow && (Desk.run-options || (Desk.inspector && Desk.draft.uid!=""))): Timeline {
+            horizontal-stretch: 1;
+        }
+        if Desk.source==3 || (Desk.run-options && !Desk.narrow): PlaybackOptions {
+            width: Desk.narrow ? 246px : 304px;
+        }
+        if Desk.source!=3 && Desk.inspector && !Desk.run-options && Desk.draft.uid!="" && !Desk.narrow: Inspector {
+            width: 292px;
+        }
+        if Desk.source!=3 && Desk.inspector && !Desk.run-options && Desk.draft.uid!="" && Desk.narrow: Inspector {
+            horizontal-stretch: 1;
+        }
+        if Desk.source!=3 && Desk.run-options && Desk.narrow: PlaybackOptions {
+            horizontal-stretch: 1;
+        }
+    }
+}

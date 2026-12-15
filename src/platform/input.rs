@@ -1,4 +1,4 @@
-use super::{Target, cursor, physical_generation};
+use super::{Target, button_vk, cursor, physical_down, physical_generation};
 use crate::core::{
     action::*,
     engine::{Input, InputBackend},
@@ -23,6 +23,7 @@ pub struct WinInput {
     default_target: Target,
     mouse: Backend,
     keyboard: Backend,
+    order: Vec<Key>,
     keys: HashMap<Key, HWND>,
     buttons: HashMap<Button, (Position, HWND)>,
     restore: bool,
@@ -37,6 +38,9 @@ pub struct WinInput {
 // HWND is only used by the single worker. Win32 window messaging is cross-thread by design.
 unsafe impl Send for WinInput {}
 impl WinInput {
+    pub fn bind(&mut self, targets: Vec<Target>) {
+        self.bound_targets = targets;
+    }
     pub fn new(
         target: Target,
         mouse: Backend,
@@ -48,6 +52,7 @@ impl WinInput {
             target,
             mouse,
             keyboard,
+            order: vec![],
             keys: HashMap::new(),
             buttons: HashMap::new(),
             restore,
@@ -63,6 +68,14 @@ impl WinInput {
     fn move_to(&mut self, p: &Position) -> AppResult<(POINT, HWND)> {
         let (c, s) = self.target.point(p)?;
         if self.mouse == Backend::Foreground {
+            if super::window_at(s.0, s.1) != self.target.handle {
+                return Err(
+                    "The click point is covered or off screen. Bring the target into view.".into(),
+                );
+            }
+            if p.mode == Coordinates::Cursor {
+                return Ok((POINT { x: c.0, y: c.1 }, self.target.hwnd()));
+            }
             let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
             let top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
             let w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
@@ -97,6 +110,9 @@ impl WinInput {
         }
     }
     fn post_mouse(&self, h: HWND, msg: u32, p: POINT, extra: usize) -> AppResult<()> {
+        if h != self.target.hwnd() && !unsafe { IsChild(self.target.hwnd(), h) }.as_bool() {
+            return Err("The target control closed. Select the window again.".into());
+        }
         if p.x < i16::MIN as i32
             || p.x > i16::MAX as i32
             || p.y < i16::MIN as i32
@@ -176,6 +192,17 @@ impl WinInput {
         if !down && !self.buttons.contains_key(&b) {
             return Ok(());
         }
+        if self.mouse == Backend::Foreground {
+            let vk = button_vk(b);
+            if down && !self.buttons.contains_key(&b) && unsafe { GetAsyncKeyState(vk.into()) } < 0
+            {
+                return Err("Release the physical mouse button before clicking.".into());
+            }
+            if !down && physical_down(vk) {
+                self.buttons.remove(&b);
+                return Ok(());
+            }
+        }
         let (pt, h) = self.move_to(p)?;
         if self.mouse == Backend::Foreground {
             send_mouse(
@@ -199,7 +226,7 @@ impl WinInput {
             self.buttons.remove(&b);
         }
         if self.mouse == Backend::Background {
-            self.post_mouse(
+            let delivery = self.post_mouse(
                 h,
                 match (b, down) {
                     (Button::Left, true) => WM_LBUTTONDOWN,
@@ -211,7 +238,15 @@ impl WinInput {
                 },
                 pt,
                 0,
-            )?;
+            );
+            if delivery.is_err() {
+                if down {
+                    self.buttons.remove(&b);
+                } else {
+                    self.buttons.insert(b, (p.clone(), h));
+                }
+            }
+            delivery?;
         }
         if self.buttons.is_empty() {
             self.mouse_child = None;
@@ -314,11 +349,26 @@ impl InputBackend for WinInput {
                     return Ok(());
                 }
                 let h = self.keys.get(&k).copied().unwrap_or(self.target.hwnd());
-                self.key(k, down, h)?;
+                if down
+                    && self.keyboard == Backend::Foreground
+                    && !self.keys.contains_key(&k)
+                    && unsafe { GetAsyncKeyState(k.vk.into()) } < 0
+                {
+                    return Err(format!(
+                        "Release {} before playing this action.",
+                        key_name(k)
+                    ));
+                }
+                if down || self.keyboard != Backend::Foreground || !physical_down(k.vk) {
+                    self.key(k, down, h)?;
+                }
                 if down {
-                    self.keys.insert(k, h);
+                    if self.keys.insert(k, h).is_none() {
+                        self.order.push(k);
+                    }
                 } else {
                     self.keys.remove(&k);
+                    self.order.retain(|held| held != &k);
                 }
                 Ok(())
             }
@@ -363,8 +413,12 @@ impl InputBackend for WinInput {
     }
     fn release_all(&mut self) {
         self.suspended.clear();
-        let keys = std::mem::take(&mut self.keys);
-        for (k, h) in keys {
+        let mut keys = std::mem::take(&mut self.keys);
+        for k in std::mem::take(&mut self.order).into_iter().rev() {
+            let Some(h) = keys.remove(&k) else { continue };
+            if self.keyboard == Backend::Foreground && physical_down(k.vk) {
+                continue;
+            }
             if self.keyboard == Backend::Foreground || self.target.validate_identity().is_ok() {
                 let _ = self.key(k, false, h);
             }
@@ -372,6 +426,9 @@ impl InputBackend for WinInput {
         let buttons = std::mem::take(&mut self.buttons);
         for (b, (p, h)) in buttons {
             if self.mouse == Backend::Foreground {
+                if physical_down(button_vk(b)) {
+                    continue;
+                }
                 let _ = send_mouse(
                     match b {
                         Button::Left => MOUSEEVENTF_LEFTUP,
@@ -419,8 +476,8 @@ impl InputBackend for WinInput {
     }
     fn pause(&mut self) {
         let mut held = self
-            .keys
-            .keys()
+            .order
+            .iter()
             .map(|k| Input::Key(*k, true))
             .collect::<Vec<_>>();
         held.extend(

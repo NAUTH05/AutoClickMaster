@@ -1,0 +1,150 @@
+import {Desk,Theme,Cmd} from "../state.slint";
+import {Label,Heading,Small,Panel,Space,Btn,Field} from "../components/base.slint";
+import {ScrollView,CheckBox} from "std-widgets.slint";
+export component SettingsPage inherits ScrollView {
+    horizontal-scrollbar-policy: always-off;
+    VerticalLayout {
+        alignment: start;
+        spacing: 14px;
+        padding-right: 8px;
+        HorizontalLayout {
+            spacing: 12px;
+            CheckBox {
+                text: "Light theme";
+                checked <=> Desk.light;
+                enabled: !Desk.locked;
+                toggled=> {
+                    Desk.send(Cmd.change);
+                }
+            }
+            CheckBox {
+                text: "Close to tray";
+                checked <=> Desk.close-tray;
+                enabled: !Desk.locked;
+                toggled=> {
+                    Desk.send(Cmd.change);
+                }
+            }
+            CheckBox {
+                text: "Launch hidden";
+                checked <=> Desk.start-hidden;
+                enabled: !Desk.locked;
+                toggled=> {
+                    Desk.send(Cmd.change);
+                }
+            }
+            Space {
+            }
+        }
+        Panel {
+            VerticalLayout {
+                padding: 14px;
+                spacing: 5px;
+                Heading {
+                    text: "Keyboard shortcuts";
+                    height: 26px;
+                }
+                for name[i] in ["Start recording","Start automation","Pause or resume","Stop automation","Capture position","Emergency stop","Stop recording"]: HorizontalLayout {
+                    spacing: 9px;
+                    height: 38px;
+                    Label {
+                        text: name;
+                        color: i==5 ? Theme.danger : Theme.ink;
+                        horizontal-stretch: 1;
+                    }
+                    Small {
+                        text: Desk.conflicts[i];
+                        color: Desk.conflicts[i]=="Always active" ? Theme.good : Theme.danger;
+                        max-width: 180px;
+                    }
+                    Btn {
+                        text: Desk.capturing==i ? "Press keys • Esc cancels" : Desk.keys[i];
+                        width: 185px;
+                        active: Desk.capturing==i;
+                        enabled: !Desk.locked;
+                        clicked=> {
+                            Desk.num(Cmd.shortcut,i);
+                        }
+                    }
+                    Btn {
+                        text: Desk.capturing==i ? "Cancel" : "Default";
+                        width: 78px;
+                        flat: true;
+                        enabled: !Desk.locked;
+                        clicked=> {
+                            if(Desk.capturing==i) {
+                                Desk.send(Cmd.cancel-key);
+                            }
+                            else {
+                                Desk.num(Cmd.reset-key,i);
+                            }
+                        }
+                    }
+                }
+                Small {
+                    text: "Ctrl+Shift+Esc always stops automation. Windows may also open Task Manager.";
+                    wrap: word-wrap;
+                }
+            }
+        }
+        Heading {
+            text: "Input limits";
+            height: 24px;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Field {
+                title: "Minimum interval";
+                value: Desk.minimum;
+                edited(v)=> {
+                    Desk.minimum=v;
+                }
+            }
+            Field {
+                title: "Events per second";
+                value: Desk.max-rate;
+                edited(v)=> {
+                    Desk.max-rate=v;
+                }
+            }
+            Field {
+                title: "Log level (restart)";
+                value: Desk.log-level;
+                edited(v)=> {
+                    Desk.log-level=v;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Btn {
+                text: "Save settings";
+                primary: true;
+                enabled: !Desk.locked;
+                clicked=> {
+                    Desk.send(Cmd.apply);
+                }
+            }
+            Space {
+            }
+        }
+        Heading {
+            text: "Diagnostics";
+            height: 24px;
+        }
+        Small {
+            text: Desk.diagnostic;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            Btn {
+                text: "Open input test window";
+                clicked=> {
+                    Desk.send(Cmd.receiver);
+                }
+            }
+            Space {
+            }
+        }
+    }
+}

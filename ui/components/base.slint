@@ -1,0 +1,146 @@
+import {Desk, Cmd, Theme} from "../state.slint";
+import {LineEdit} from "std-widgets.slint";
+export component Label inherits Text {
+    color: Theme.ink;
+    font-size: Theme.body;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Small inherits Label {
+    color: Theme.muted;
+    font-size: 12px;
+}
+
+export component Heading inherits Label {
+    font-weight: 600;
+    font-size: 15px;
+}
+
+export component Glyph inherits Label {
+    font-family: "Segoe MDL2 Assets";
+    font-size: 15px;
+    horizontal-alignment: center;
+}
+
+export component Panel inherits Rectangle {
+    background: Theme.panel;
+    border-radius: Theme.radius;
+    border-color: Theme.border;
+    border-width: 1px;
+}
+
+export component Space inherits Rectangle {
+    horizontal-stretch: 1;
+}
+
+export component Btn inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> active;
+    in property <bool> flat;
+    in property <bool> enabled: true;
+    in property <bool> left;
+    callback clicked;
+    height: Theme.control;
+    min-width: self.text=="" ? 32px : 36px;
+    preferred-width: content.preferred-width;
+    horizontal-stretch: 0;
+    border-radius: 7px;
+    border-width: focus.has-focus ? 1px : 0px;
+    border-color: Theme.accent;
+    opacity: enabled ? 1 : 0.44;
+    background: !enabled ? Theme.raised : tap.pressed ? Theme.brand.darker(18%) : primary ? (tap.has-hover ? Theme.brand.brighter(12%) : Theme.brand) : danger ? (tap.has-hover ? Theme.warning.brighter(12%) : Theme.warning) : active ? Theme.active : tap.has-hover ? Theme.raised.brighter(10%) : flat ? transparent : Theme.raised;
+    animate background {
+        duration: Theme.transition;
+    }
+    property <color> ink: primary || tap.pressed ? white : danger ? Theme.danger : active ? Theme.accent : Theme.ink;
+    content := HorizontalLayout {
+        padding-left: root.text=="" ? 8px : 11px;
+        padding-right: root.text=="" ? 8px : 11px;
+        spacing: 7px;
+        alignment: root.left ? start : center;
+        if root.icon!="": Glyph {
+            text: root.icon;
+            color: root.ink;
+            width: 16px;
+            font-size: 14px;
+        }
+        if root.text!="": Label {
+            text: root.text;
+            color: root.ink;
+            font-weight: 600;
+        }
+    }
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default=> {
+        if(root.enabled) {
+            root.clicked();
+        }
+    }
+    forward-focus: focus;
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e)=> {
+            if(e.text==Key.Return || e.text==" ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    tap := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked=> {
+            focus.focus();
+            root.clicked();
+        }
+    }
+}
+
+export component Field inherits VerticalLayout {
+    in property <string> title;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in property <string> value;
+    callback edited(string);
+    spacing: 4px;
+    horizontal-stretch: 1;
+    Small {
+        text: root.title;
+        height: 17px;
+    }
+    LineEdit {
+        min-width: 40px;
+        enabled: root.enabled && !Desk.locked;
+        text: root.value;
+        placeholder-text: root.hint;
+        edited=> {
+            root.edited(self.text);
+            Desk.send(Cmd.change);
+        }
+        accepted=> {
+            Desk.send(Cmd.apply);
+        }
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <color> ink: Theme.good;
+    background: ink.transparentize(0.88);
+    border-radius: 11px;
+    height: 22px;
+    preferred-width: cap.preferred-width + 18px;
+    horizontal-stretch: 0;
+    cap := Small {
+        text: root.text;
+        color: root.ink;
+        horizontal-alignment: center;
+        font-weight: 600;
+    }
+}

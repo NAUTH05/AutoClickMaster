@@ -1,0 +1,345 @@
+import {Desk, Cmd,Theme} from "../state.slint";
+import {Panel,Btn,Label,Small,Heading,Field,Space} from "base.slint";
+import {CheckBox,ComboBox,ScrollView} from "std-widgets.slint";
+export component Inspector inherits Panel {
+    property <int> k: Desk.draft.kind;
+    property <bool> single: Desk.source==3;
+    property <bool> mouse: k==0 || (k>=6 && k<=9);
+    VerticalLayout {
+        padding: 13px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 6px;
+            height: 30px;
+            Heading {
+                text: root.single ? "Click settings" : ["Mouse click","Key down","Key up","Key tap / hold","Key combination","Wait","Move pointer","Button down","Button up","Scroll","Stop macro","Repeat group"][root.k];
+                horizontal-stretch: 1;
+            }
+            if !root.single: Btn {
+                text: "Test";
+                icon: "";
+                height: 29px;
+                enabled: !Desk.locked;
+                clicked=> {
+                    Desk.send(Cmd.test);
+                }
+            }
+            if !root.single: Btn {
+                icon: "";
+                flat: true;
+                height: 29px;
+                clicked=> {
+                    Desk.inspector=false;
+                }
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                spacing: 10px;
+                padding-right: 6px;
+                alignment: start;
+                if !root.single: Field {
+                    title: "Action name";
+                    value: Desk.draft.name;
+                    edited(v)=> {
+                        Desk.draft.name=v;
+                    }
+                }
+                if root.mouse: VerticalLayout {
+                    spacing: 6px;
+                    Small {
+                        text: "Position";
+                        height: 17px;
+                    }
+                    ComboBox {
+                        enabled: !Desk.locked;
+                        model: ["Screen pixels","Window pixels","Normalized (0–1)","Current cursor"];
+                        current-index: Desk.draft.coord;
+                        selected(v)=> {
+                            Desk.draft.coord=self.current-index;
+                            Desk.send(Cmd.change);
+                        }
+                    }
+                    if Desk.draft.coord!=3: HorizontalLayout {
+                        spacing: 8px;
+                        Field {
+                            title: "X";
+                            value: Desk.draft.x;
+                            edited(v)=> {
+                                Desk.draft.x=v;
+                            }
+                        }
+                        Field {
+                            title: "Y";
+                            value: Desk.draft.y;
+                            edited(v)=> {
+                                Desk.draft.y=v;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Btn {
+                            icon: "";
+                            text: Desk.draft.coord==3 ? "Pick fixed position" : "Pick position";
+                            active: true;
+                            horizontal-stretch: 1;
+                            enabled: !Desk.locked;
+                            clicked=> {
+                                Desk.num(Cmd.pick,0);
+                            }
+                        }
+                        if Desk.draft.coord!=3: Btn {
+                            icon: "";
+                            text: "Preview";
+                            enabled: !Desk.locked;
+                            clicked=> {
+                                Desk.send(Cmd.preview);
+                            }
+                        }
+                    }
+                }
+                if root.k==0 || root.k==7 || root.k==8: VerticalLayout {
+                    spacing: 5px;
+                    Small {
+                        text: "Mouse button";
+                        height: 17px;
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        for b[i] in ["Left","Right","Middle"]: Btn {
+                            text: b;
+                            active: Desk.draft.button==i;
+                            horizontal-stretch: 1;
+                            enabled: !Desk.locked;
+                            clicked=> {
+                                Desk.draft.button=i;
+                                Desk.send(Cmd.change);
+                            }
+                        }
+                    }
+                }
+                if root.k>=1 && root.k<=4: VerticalLayout {
+                    spacing: 7px;
+                    Field {
+                        title: "Key or shortcut";
+                        value: Desk.draft.key;
+                        edited(v)=> {
+                            Desk.draft.key=v;
+                        }
+                    }
+                    Btn {
+                        icon: "";
+                        text: Desk.capturing==7 ? "Press a key • Esc cancels" : "Capture key";
+                        horizontal-stretch: 1;
+                        enabled: !Desk.locked;
+                        clicked=> {
+                            Desk.send(Cmd.key);
+                        }
+                    }
+                    if root.k==4: Small {
+                        text: "Use + between keys, e.g. Ctrl+Shift+E";
+                        wrap: word-wrap;
+                    }
+                }
+                if root.k==9: HorizontalLayout {
+                    spacing: 8px;
+                    Field {
+                        title: "Vertical (+ up)";
+                        value: Desk.draft.vertical;
+                        edited(v)=> {
+                            Desk.draft.vertical=v;
+                        }
+                    }
+                    Field {
+                        title: "Horizontal (+ right)";
+                        value: Desk.draft.horizontal;
+                        edited(v)=> {
+                            Desk.draft.horizontal=v;
+                        }
+                    }
+                }
+                if root.k==0 || root.k==11: HorizontalLayout {
+                    spacing: 8px;
+                    Field {
+                        title: "Count";
+                        value: Desk.draft.count;
+                        edited(v)=> {
+                            Desk.draft.count=v;
+                        }
+                    }
+                    Field {
+                        title: "Interval";
+                        value: Desk.draft.interval;
+                        edited(v)=> {
+                            Desk.draft.interval=v;
+                        }
+                    }
+                }
+                if root.k==3 || root.k==4 || root.k==0: Field {
+                    title: "Hold duration";
+                    value: Desk.draft.hold;
+                    edited(v)=> {
+                        Desk.draft.hold=v;
+                    }
+                }
+                if root.k==5: Field {
+                    title: "Wait duration";
+                    value: Desk.draft.hold;
+                    edited(v)=> {
+                        Desk.draft.hold=v;
+                    }
+                }
+                if root.k==11: Btn {
+                    text: "Add inside group";
+                    icon: "";
+                    active: true;
+                    enabled: !Desk.locked;
+                    clicked=> {
+                        Desk.insertion=2;
+                        Desk.modal=1;
+                    }
+                }
+                if !root.single: HorizontalLayout {
+                    spacing: 8px;
+                    Field {
+                        title: "Delay before";
+                        value: Desk.draft.before;
+                        edited(v)=> {
+                            Desk.draft.before=v;
+                        }
+                    }
+                    Field {
+                        title: "Delay after";
+                        value: Desk.draft.after;
+                        edited(v)=> {
+                            Desk.draft.after=v;
+                        }
+                    }
+                }
+                Small {
+                    text: "Durations accept ms, s, min or h.";
+                    wrap: word-wrap;
+                }
+                if !root.single: CheckBox {
+                    text: "Bind to current target";
+                    checked: Desk.draft.bound;
+                    enabled: !Desk.locked;
+                    toggled=> {
+                        Desk.draft.bound=self.checked;
+                        Desk.send(Cmd.change);
+                    }
+                }
+                if !root.single: Btn {
+                    text: "Advanced JSON";
+                    flat: true;
+                    enabled: !Desk.locked;
+                    clicked=> {
+                        Desk.send(Cmd.load-raw);
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Btn {
+                text: "Reset";
+                enabled: !Desk.locked;
+                clicked=> {
+                    Desk.send(Cmd.revert);
+                }
+            }
+            Btn {
+                text: "Apply";
+                primary: true;
+                horizontal-stretch: 1;
+                enabled: !Desk.locked;
+                clicked=> {
+                    Desk.send(Cmd.apply);
+                }
+            }
+        }
+    }
+}
+
+export component PlaybackOptions inherits Panel {
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        Heading {
+            text: "Playback";
+            height: 24px;
+        }
+        ScrollView {
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                spacing: 11px;
+                alignment: start;
+                padding-right: 6px;
+                CheckBox {
+                    text: "Repeat continuously";
+                    checked <=> Desk.continuous;
+                    enabled: !Desk.locked;
+                    toggled=> {
+                        Desk.send(Cmd.change);
+                    }
+                }
+                if !Desk.continuous: Field {
+                    title: "Cycles";
+                    value: Desk.repeats;
+                    edited(v)=> {
+                        Desk.repeats=v;
+                    }
+                }
+                Field {
+                    title: "Interval between cycles";
+                    value: Desk.delay;
+                    edited(v)=> {
+                        Desk.delay=v;
+                    }
+                }
+                Field {
+                    title: "Start countdown";
+                    value: Desk.countdown;
+                    edited(v)=> {
+                        Desk.countdown=v;
+                    }
+                }
+                Field {
+                    title: "Speed ×";
+                    value: Desk.speed;
+                    edited(v)=> {
+                        Desk.speed=v;
+                    }
+                }
+                CheckBox {
+                    text: "Restore cursor";
+                    checked <=> Desk.restore;
+                    enabled: !Desk.locked;
+                    toggled=> {
+                        Desk.send(Cmd.change);
+                    }
+                }
+                CheckBox {
+                    text: "Pause on physical input";
+                    checked <=> Desk.pause-input;
+                    enabled: !Desk.locked;
+                    toggled=> {
+                        Desk.send(Cmd.change);
+                    }
+                }
+            }
+        }
+        if Desk.source==3: Btn {
+            text: "Test once";
+            icon: "";
+            enabled: !Desk.locked;
+            horizontal-stretch: 1;
+            clicked=> {
+                Desk.send(Cmd.test);
+            }
+        }
+    }
+}

@@ -7,6 +7,10 @@ use std::{
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub placement: Option<(i32, i32, u32, u32)>,
+    #[serde(default)]
+    pub recent: Vec<TargetIdentity>,
     pub light: bool,
     pub close_to_tray: bool,
     pub start_hidden: bool,
@@ -16,13 +20,13 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            placement: None,
+            recent: vec![],
             light: false,
             close_to_tray: false,
             start_hidden: false,
             log_level: "info".into(),
-            hotkeys: ["F5", "F6", "F7", "F8", "F9", "CTRL+SHIFT+ESC"]
-                .map(str::to_string)
-                .to_vec(),
+            hotkeys: default_hotkeys(),
         }
     }
 }
@@ -35,7 +39,7 @@ pub struct Catalog {
 }
 impl Default for Catalog {
     fn default() -> Self {
-        let p = Profile::default();
+        let p = Profile::fresh();
         Self {
             version: 1,
             settings: Settings::default(),
@@ -84,10 +88,7 @@ impl Store {
         if path.exists() && read_catalog(&path).is_ok() {
             fs::copy(&path, self.root.join("catalog.backup.json")).map_err(|e| e.to_string())?;
         }
-        atomic_write(
-            &path,
-            &serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?,
-        )
+        atomic_write(&path, &serde_json::to_vec(c).map_err(|e| e.to_string())?)
     }
     pub fn import(path: &Path) -> AppResult<Profile> {
         let bytes = limited_read(path)?;
@@ -95,16 +96,14 @@ impl Store {
             serde_json::from_slice(&bytes).map_err(|e| format!("Invalid profile JSON: {e}"))?;
         p.validate(&[])?;
         validate_hotkeys(&p.hotkeys)?;
+        p.prepare();
         p.id = id();
         p.modified = now();
         Ok(p)
     }
     pub fn export(path: &Path, p: &Profile) -> AppResult<()> {
         p.validate(&[])?;
-        atomic_write(
-            path,
-            &serde_json::to_vec_pretty(p).map_err(|e| e.to_string())?,
-        )
+        atomic_write(path, &serde_json::to_vec(p).map_err(|e| e.to_string())?)
     }
 }
 fn limited_read(path: &Path) -> AppResult<Vec<u8>> {
@@ -114,15 +113,25 @@ fn limited_read(path: &Path) -> AppResult<Vec<u8>> {
     fs::read(path).map_err(|e| e.to_string())
 }
 fn read_catalog(path: &Path) -> AppResult<Catalog> {
-    let c: Catalog = serde_json::from_slice(&limited_read(path)?).map_err(|e| e.to_string())?;
+    let mut c: Catalog = serde_json::from_slice(&limited_read(path)?).map_err(|e| e.to_string())?;
     validate_catalog(&c)?;
+    let mut seen = std::collections::HashSet::new();
+    for p in &mut c.profiles {
+        p.prepare();
+        if p.id.is_empty() || !seen.insert(p.id.clone()) {
+            p.id = id();
+        }
+    }
     Ok(c)
 }
 fn validate_catalog(c: &Catalog) -> AppResult<()> {
     if c.version != 1 {
         return Err("Unsupported catalog version; migration is required".into());
     }
-    if c.profiles.is_empty() || c.profiles.len() > 1000 || c.settings.hotkeys.len() != 6 {
+    if c.profiles.is_empty()
+        || c.profiles.len() > 1000
+        || !(6..=7).contains(&c.settings.hotkeys.len())
+    {
         return Err("Invalid catalog".into());
     }
     for p in &c.profiles {
@@ -131,7 +140,7 @@ fn validate_catalog(c: &Catalog) -> AppResult<()> {
     }
     Ok(())
 }
-fn validate_hotkeys(keys: &[String]) -> AppResult<()> {
+pub fn validate_hotkeys(keys: &[String]) -> AppResult<()> {
     let mut seen = vec![];
     for text in keys {
         let (mods, key) = crate::platform::parse_hotkey(text)?;
@@ -143,6 +152,9 @@ fn validate_hotkeys(keys: &[String]) -> AppResult<()> {
     Ok(())
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> AppResult<()> {
+    if bytes.len() > 32 * 1024 * 1024 {
+        return Err("File exceeds 32 MiB. Export large profiles separately before saving.".into());
+    }
     use std::io::Write;
     let temp = path.with_extension(format!("{}.tmp", id()));
     let mut f = fs::OpenOptions::new()

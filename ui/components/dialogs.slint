@@ -1,0 +1,430 @@
+import {Desk,Cmd,Theme} from "../state.slint";
+import {Label,Heading,Small,Glyph,Panel,Space,Btn,Field,Badge} from "base.slint";
+import {LineEdit,TextEdit,ComboBox,ScrollView,ListView} from "std-widgets.slint";
+export component Dialogs inherits Rectangle {
+    background: #050710b0;
+    TouchArea {
+        clicked=> {
+            Desk.send(Cmd.dismiss);
+        }
+    }
+    Panel {
+        width: min(560px,parent.width - 32px);
+        height: min(parent.height - 30px,Desk.modal==4 ? 195px : Desk.modal==3 ? 330px : Desk.modal==2 ? 385px : 500px);
+        x: (parent.width - self.width)/2;
+        y: (parent.height - self.height)/2;
+        TouchArea {
+        }
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+            HorizontalLayout {
+                height: 34px;
+                Heading {
+                    text: ["","Add action","Action tools","Use recording","Confirm change","Select a window","Input compatibility","Advanced action JSON"][Desk.modal];
+                    horizontal-stretch: 1;
+                }
+                Btn {
+                    flat: true;
+                    icon: "";
+                    clicked=> {
+                        Desk.send(Cmd.dismiss);
+                    }
+                }
+            }
+            if Desk.modal==1: VerticalLayout {
+                spacing: 9px;
+                LineEdit {
+                    text <=> Desk.filter;
+                    placeholder-text: "Search mouse, keyboard, timing or control flow";
+                }
+                ScrollView {
+                    horizontal-scrollbar-policy: always-off;
+                    VerticalLayout {
+                        spacing: 5px;
+                        alignment: start;
+                        padding-right: 8px;
+                        for title[i] in ["Mouse    •    Click","Keyboard    •    Key down","Keyboard    •    Key up","Keyboard    •    Tap or hold key","Keyboard    •    Combination","Timing    •    Wait","Mouse    •    Move pointer","Mouse    •    Button down","Mouse    •    Button up","Mouse    •    Scroll","Control flow    •    Stop macro","Control flow    •    Repeat group"] : VerticalLayout {
+                            if Desk.matches(title,Desk.filter): Btn {
+                                text: title;
+                                left: true;
+                                horizontal-stretch: 1;
+                                clicked=> {
+                                    Desk.num(Cmd.add,i);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if Desk.modal==2: VerticalLayout {
+                spacing: 8px;
+                alignment: start;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Btn {
+                        text: "Copy";
+                        clicked=> {
+                            Desk.send(Cmd.copy);
+                        }
+                    }
+                    Btn {
+                        text: "Paste after";
+                        enabled: Desk.can-paste;
+                        clicked=> {
+                            Desk.send(Cmd.paste);
+                        }
+                    }
+                    Btn {
+                        text: "Enable / disable";
+                        clicked=> {
+                            Desk.send(Cmd.toggle);
+                        }
+                    }
+                    Btn {
+                        text: "Delete";
+                        danger: true;
+                        clicked=> {
+                            Desk.send(Cmd.remove);
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    for name[i] in ["Insert after","Insert before","Add inside group"]: Btn {
+                        text: name;
+                        enabled: i!=2 || Desk.draft.kind==11;
+                        clicked=> {
+                            Desk.insertion=i;
+                            if(Desk.studio) {
+                                Desk.modal=1;
+                            }
+                            else {
+                                Desk.num(Cmd.add,0);
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Btn {
+                        text: "Group in repeat";
+                        clicked=> {
+                            Desk.send(Cmd.group);
+                        }
+                    }
+                    Btn {
+                        text: "Ungroup";
+                        enabled: Desk.draft.kind==11;
+                        clicked=> {
+                            Desk.send(Cmd.ungroup);
+                        }
+                    }
+                    Btn {
+                        text: "Test once";
+                        clicked=> {
+                            Desk.send(Cmd.test);
+                        }
+                    }
+                }
+                Small {
+                    text: "Use the checkmarks to select additional actions in the same group.";
+                    wrap: word-wrap;
+                }
+                Heading {
+                    text: "Clean up timing";
+                    height: 25px;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Btn {
+                        text: "Trim to selection";
+                        clicked=> {
+                            Desk.send(Cmd.trim);
+                        }
+                    }
+                    Btn {
+                        text: "Remove moves";
+                        clicked=> {
+                            Desk.send(Cmd.no-moves);
+                        }
+                    }
+                    Btn {
+                        text: "Clear delays";
+                        clicked=> {
+                            Desk.send(Cmd.no-idle);
+                        }
+                    }
+                }
+            }
+            if Desk.modal==3: VerticalLayout {
+                spacing: 7px;
+                alignment: start;
+                for name[i] in ["Save as a new macro","Append to sequence","Insert before selected action","Replace sequence…"]: Btn {
+                    text: name;
+                    primary: i==0;
+                    horizontal-stretch: 1;
+                    clicked=> {
+                        Desk.num(Cmd.merge,i);
+                    }
+                }
+                if Desk.reviewing: Btn {
+                    text: "Discard this take…";
+                    danger: true;
+                    horizontal-stretch: 1;
+                    clicked=> {
+                        Desk.send(Cmd.discard);
+                    }
+                }
+            }
+            if Desk.modal==4: VerticalLayout {
+                spacing: 10px;
+                Label {
+                    text: Desk.confirm-text;
+                    wrap: word-wrap;
+                    vertical-stretch: 1;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Space {
+                    }
+                    Btn {
+                        text: "Cancel";
+                        clicked=> {
+                            Desk.send(Cmd.dismiss);
+                        }
+                    }
+                    Btn {
+                        text: "Confirm";
+                        danger: true;
+                        clicked=> {
+                            Desk.send(Cmd.confirm);
+                        }
+                    }
+                }
+            }
+            if Desk.modal==5: VerticalLayout {
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 7px;
+                    LineEdit {
+                        placeholder-text: "Search apps and window titles";
+                        text <=> Desk.target-search;
+                        horizontal-stretch: 1;
+                        edited=> {
+                            Desk.send(Cmd.target-search);
+                        }
+                    }
+                    Btn {
+                        text: "Refresh";
+                        clicked=> {
+                            Desk.send(Cmd.refresh);
+                        }
+                    }
+                    Btn {
+                        text: "Pick window";
+                        clicked=> {
+                            Desk.send(Cmd.pick-window);
+                        }
+                    }
+                }
+                ListView {
+                    vertical-stretch: 1;
+                    horizontal-scrollbar-policy: always-off;
+                    for t in Desk.targets: Rectangle {
+                        height: 58px;
+                        Rectangle {
+                            height: 53px;
+                            background: tap.has-hover ? Theme.active : Theme.raised;
+                            border-radius: 7px;
+                            width: parent.width - 6px;
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 11px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 26px;
+                                    height: 30px;
+                                    if t.icon.width>0: Image {
+                                        source: t.icon;
+                                        width: 24px;
+                                        height: 24px;
+                                    }
+                                    if t.icon.width==0: Glyph {
+                                        text: "";
+                                        color: Theme.accent;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Label {
+                                        text: t.title;
+                                        font-weight: 600;
+                                    }
+                                    Small {
+                                        text: t.detail;
+                                    }
+                                }
+                                Badge {
+                                    text: t.badge;
+                                    ink: Theme.accent;
+                                }
+                            }
+                            tap := TouchArea {
+                                clicked=> {
+                                    Desk.item(Cmd.select-target,t.uid);
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    Btn {
+                        text: "Disconnect";
+                        flat: true;
+                        clicked=> {
+                            Desk.item(Cmd.select-target,"");
+                        }
+                    }
+                    Space {
+                    }
+                    Btn {
+                        text: "Open test window";
+                        clicked=> {
+                            Desk.send(Cmd.receiver);
+                        }
+                    }
+                }
+            }
+            if Desk.modal==6: ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                VerticalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    Small {
+                        text: "Background input is experimental. Choose harmless test inputs and check the response in the selected window.";
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        for device[i] in ["Mouse","Keyboard"]: VerticalLayout {
+                            spacing: 5px;
+                            Small {
+                                text: device;
+                            }
+                            ComboBox {
+                                model: ["Foreground","Background"];
+                                current-index: i==0 ? Desk.mouse-mode : Desk.key-mode;
+                                enabled: !Desk.locked;
+                                selected(v)=> {
+                                    if(i==0) {
+                                        Desk.mouse-mode=self.current-index;
+                                    }
+                                    else {
+                                        Desk.key-mode=self.current-index;
+                                    }
+                                    Desk.send(Cmd.change);
+                                }
+                            }
+                        }
+                    }
+                    Label {
+                        text: Desk.compatibility;
+                        wrap: word-wrap;
+                        color: Theme.accent;
+                    }
+                    HorizontalLayout {
+                        spacing: 7px;
+                        Field {
+                            title: "Window X";
+                            value: Desk.probe-x;
+                            edited(v)=> {
+                                Desk.probe-x=v;
+                            }
+                        }
+                        Field {
+                            title: "Window Y";
+                            value: Desk.probe-y;
+                            edited(v)=> {
+                                Desk.probe-y=v;
+                            }
+                        }
+                        Field {
+                            title: "Test key";
+                            value: Desk.probe-key;
+                            edited(v)=> {
+                                Desk.probe-key=v;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Btn {
+                            text: "Test one click";
+                            enabled: !Desk.locked && Desk.mouse-mode==1;
+                            clicked=> {
+                                Desk.num(Cmd.probe,0);
+                            }
+                        }
+                        Btn {
+                            text: "Test one key";
+                            enabled: !Desk.locked && Desk.key-mode==1;
+                            clicked=> {
+                                Desk.num(Cmd.probe,1);
+                            }
+                        }
+                    }
+                    if Desk.pending: HorizontalLayout {
+                        spacing: 7px;
+                        Btn {
+                            text: "I saw a response";
+                            clicked=> {
+                                Desk.num(Cmd.verdict,1);
+                            }
+                        }
+                        Btn {
+                            text: "No response";
+                            danger: true;
+                            clicked=> {
+                                Desk.num(Cmd.verdict,0);
+                            }
+                        }
+                    }
+                    Btn {
+                        text: "Use foreground for both";
+                        enabled: !Desk.locked;
+                        clicked=> {
+                            Desk.mouse-mode=0;
+                            Desk.key-mode=0;
+                            Desk.send(Cmd.change);
+                            Desk.send(Cmd.dismiss);
+                        }
+                    }
+                }
+            }
+            if Desk.modal==7: VerticalLayout {
+                spacing: 10px;
+                TextEdit {
+                    text <=> Desk.raw;
+                    vertical-stretch: 1;
+                }
+                Btn {
+                    text: "Apply JSON";
+                    primary: true;
+                    clicked=> {
+                        Desk.send(Cmd.raw);
+                    }
+                }
+            }
+            if Desk.error!="": Small {
+                text: Desk.error;
+                color: Theme.danger;
+                wrap: word-wrap;
+                max-height: 48px;
+            }
+        }
+    }
+}

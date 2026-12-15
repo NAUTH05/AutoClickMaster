@@ -68,11 +68,31 @@ fn main() -> Result<(), String> {
         engine.shutdown();
         let latency = stop.elapsed();
         let snap = engine.snapshot();
-        let result = serde_json::json!({"kind":"Win32 background engine + benchmark harness (no Slint UI)","idle_seconds":5,"idle_cpu_percent":idle.0,"idle_working_set_mib":idle.1,"active_seconds":10,"active_cpu_percent":active.0,"active_working_set_mib":active.1,"inputs":snap.actions,"cycles":snap.cycles,"stop_join_ms":latency.as_secs_f64()*1000.0,"max_schedule_late_ms":snap.max_late.as_secs_f64()*1000.0,"receiver_counters":test_window::counters(&target),"engine_error":snap.error});
+        // Synchronous counter queries can overtake the final posted messages.
+        // Keep both readings and bound the time allowed for the receiver to drain.
+        let initial = test_window::counters(&target);
+        let mut received = initial;
+        let until = Instant::now() + Duration::from_secs(2);
+        while received.is_none_or(|pair| pair.0 < snap.actions) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+            received = test_window::counters(&target);
+        }
+        let result = serde_json::json!({
+            "kind":"Win32 background engine + benchmark harness (no Slint UI)",
+            "idle_seconds":5, "idle_cpu_percent":idle.0, "idle_working_set_mib":idle.1,
+            "active_seconds":10, "active_cpu_percent":active.0, "active_working_set_mib":active.1,
+            "inputs":snap.actions, "cycles":snap.cycles,
+            "stop_join_ms":latency.as_secs_f64()*1000.0,
+            "max_schedule_late_ms":snap.max_late.as_secs_f64()*1000.0,
+            "immediate_counters":initial, "receiver_counters":received, "engine_error":snap.error
+        });
         println!(
             "{}",
             serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
         );
+        if !snap.error.is_empty() || received.is_none_or(|r| r.0 < snap.actions) {
+            return Err("Receiver did not acknowledge the workload".into());
+        }
         Ok(())
     })();
     let _ = child.kill();
