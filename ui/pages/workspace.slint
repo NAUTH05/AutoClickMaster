@@ -86,13 +86,20 @@ component ActionRow inherits Rectangle {
                     }
                 }
             }
-            Small {
-                width: 22px;
-                text: root.number;
-                color: root.playing ? Theme.good : Theme.muted;
-                horizontal-alignment: center;
-            }
             Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 12px;
+                background: root.playing ? Theme.good : (!Desk.studio && root.selected) ? #f39512 : !Desk.studio ? Theme.brand : transparent;
+                Small {
+                    text: root.number;
+                    color: root.playing || !Desk.studio ? #ffffff : Theme.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    font-weight: !Desk.studio ? 700 : 400;
+                }
+            }
+            if Desk.studio: Rectangle {
                 width: 32px;
                 height: 32px;
                 border-radius: 7px;
@@ -126,6 +133,24 @@ component ActionRow inherits Rectangle {
                 text: root.data.active ? root.data.timing : "Disabled";
                 color: root.playing ? Theme.good : Theme.muted;
                 max-width: 100px;
+            }
+            if !Desk.studio: Btn {
+                flat: true;
+                icon: "";
+                accessible-label: "Replace point position";
+                enabled: !Desk.locked;
+                clicked=> {
+                    Desk.item(Cmd.replace-pos, root.data.uid);
+                }
+            }
+            if !Desk.studio: Btn {
+                flat: true;
+                icon: "";
+                accessible-label: "Test this point";
+                enabled: !Desk.locked;
+                clicked=> {
+                    Desk.item(Cmd.test-row, root.data.uid);
+                }
             }
             Btn {
                 flat: true;
@@ -178,17 +203,18 @@ component Timeline inherits VerticalLayout {
             }
         }
         if !Desk.studio: Btn {
-            text: "Pick multiple";
+            text: "Visual editor";
             icon: "";
+            primary: true;
             enabled: !Desk.locked;
             clicked=> {
-                Desk.num(Cmd.pick,1);
+                Desk.send(Cmd.edit-points);
             }
         }
         Btn {
             icon: "";
             text: Desk.studio ? "Add action" : "Add point";
-            active: true;
+            active: Desk.studio;
             enabled: !Desk.locked;
             clicked=> {
                 Desk.insertion=0;
@@ -199,6 +225,21 @@ component Timeline inherits VerticalLayout {
                     Desk.num(Cmd.add,0);
                 }
             }
+        }
+    }
+    if !Desk.studio: HorizontalLayout {
+        spacing: 8px;
+        height: 28px;
+        CheckBox {
+            text: Desk.keys[4] + " replaces selected point";
+            checked <=> Desk.f9-replace;
+            enabled: !Desk.locked;
+        }
+        Space {
+        }
+        if Desk.estimated-cycle != "": Small {
+            text: Desk.estimated-cycle;
+            color: Theme.muted;
         }
     }
     if Desk.rows.length==0: Panel {
@@ -213,12 +254,12 @@ component Timeline inherits VerticalLayout {
                 height: 42px;
             }
             Heading {
-                text: Desk.studio ? "Create your first action" : "Pick your first point";
+                text: Desk.studio ? "Create your first action" : "Open the Visual Point Editor";
                 horizontal-alignment: center;
                 height: 24px;
             }
             Small {
-                text: Desk.studio ? "Record a sequence or add a mouse, keyboard or timing action." : "Click several positions, then press Enter. You can also capture with " + Desk.keys[4] + ".";
+                text: Desk.studio ? "Record a sequence or add a mouse, keyboard or timing action." : "Click to add points, drag markers to reposition, Delete to remove, then Enter to save or Esc to cancel. Hotkey " + Desk.keys[4] + " captures the live cursor.";
                 horizontal-alignment: center;
                 wrap: word-wrap;
             }
@@ -226,7 +267,7 @@ component Timeline inherits VerticalLayout {
                 alignment: center;
                 Btn {
                     primary: true;
-                    text: Desk.studio ? "Add action" : "Pick positions";
+                    text: Desk.studio ? "Add action" : "Open Visual Editor";
                     enabled: !Desk.locked;
                     clicked=> {
                         if(Desk.studio) {
@@ -234,7 +275,7 @@ component Timeline inherits VerticalLayout {
                             Desk.modal=1;
                         }
                         else {
-                            Desk.num(Cmd.pick,1);
+                            Desk.send(Cmd.edit-points);
                         }
                     }
                 }
@@ -285,6 +326,13 @@ component Timeline inherits VerticalLayout {
             enabled: !Desk.locked;
             clicked=> {
                 Desk.send(Cmd.preview);
+            }
+        }
+        if !Desk.studio: Btn {
+            text: "Apply to marked";
+            enabled: !Desk.locked;
+            clicked=> {
+                Desk.send(Cmd.apply-marked);
             }
         }
         Btn {

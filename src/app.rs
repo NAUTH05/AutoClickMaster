@@ -49,7 +49,8 @@ struct App {
     take: Option<Vec<Step>>,
     countdown: Option<Instant>,
     converting: bool,
-    picking: Option<i32>,
+    picking: Option<CaptureIntent>,
+    pick_target_id: Option<String>,
     dirty: Option<Instant>,
     edit: Option<Instant>,
     invalid: bool,
@@ -264,6 +265,17 @@ impl App {
                 u.set_modal(0);
                 self.start(u, true)?;
             }
+            TestRow => {
+                if !s.is_empty() {
+                    let i = self.source();
+                    self.tracks[i].select(s);
+                    self.rows(u);
+                }
+                u.set_modal(0);
+                self.start(u, true)?;
+            }
+            Preset => self.apply_preset(u, n)?,
+            ApplyMarked => self.apply_to_marked(u)?,
             Save if self.take.is_some() => u.set_modal(3),
             Apply | Save => {
                 self.queue_save()?;
@@ -298,14 +310,22 @@ impl App {
             SelectTarget => self.select_target(u, s)?,
             Probe => self.probe(u, n == 1)?,
             Verdict => self.verdict(u, n == 1)?,
-            Pick | PickWindow | Preview => self.pick(
-                u,
-                match c {
-                    PickWindow => 2,
-                    Preview => 3,
-                    _ => n,
-                },
-            )?,
+            Pick | EditPoints | ReplacePos | PickWindow | Preview => {
+                if !s.is_empty() && c == ReplacePos {
+                    let i = self.source();
+                    self.tracks[i].select(s);
+                    self.rows(u);
+                }
+                let intent = match c {
+                    PickWindow => CaptureIntent::PickTargetWindow,
+                    Preview => CaptureIntent::PreviewPoints,
+                    EditPoints => CaptureIntent::EditPoints,
+                    ReplacePos => CaptureIntent::ReplaceSelectedPoint,
+                    _ if n == 1 => CaptureIntent::AddMultiplePoints,
+                    _ => CaptureIntent::ReplaceSelectedPoint,
+                };
+                self.start_capture(u, intent)?;
+            }
             Key | Shortcut => {
                 u.set_capturing(if c == Key { 7 } else { n });
                 self.host.capture_key();
@@ -389,6 +409,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         converting: false,
         countdown: None,
         picking: None,
+        pick_target_id: None,
         dirty: None,
         edit: None,
         invalid: false,

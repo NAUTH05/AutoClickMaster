@@ -83,12 +83,12 @@ export component Inspector inherits Panel {
                         spacing: 6px;
                         Btn {
                             icon: "";
-                            text: Desk.draft.coord==3 ? "Pick fixed position" : "Pick position";
+                            text: Desk.draft.coord==3 ? "Pick fixed position" : "Replace position";
                             active: true;
                             horizontal-stretch: 1;
                             enabled: !Desk.locked;
                             clicked=> {
-                                Desk.num(Cmd.pick,0);
+                                Desk.send(Cmd.replace-pos);
                             }
                         }
                         if Desk.draft.coord!=3: Btn {
@@ -164,14 +164,14 @@ export component Inspector inherits Panel {
                 if root.k==0 || root.k==11: HorizontalLayout {
                     spacing: 8px;
                     Field {
-                        title: "Count";
+                        title: root.k==0 ? "Clicks at point" : "Repeat count";
                         value: Desk.draft.count;
                         edited(v)=> {
                             Desk.draft.count=v;
                         }
                     }
                     Field {
-                        title: "Interval";
+                        title: root.k==0 ? "Between clicks" : "Between repeats";
                         value: Desk.draft.interval;
                         edited(v)=> {
                             Desk.draft.interval=v;
@@ -179,7 +179,7 @@ export component Inspector inherits Panel {
                     }
                 }
                 if root.k==3 || root.k==4 || root.k==0: Field {
-                    title: "Hold duration";
+                    title: "Button / key hold";
                     value: Desk.draft.hold;
                     edited(v)=> {
                         Desk.draft.hold=v;
@@ -269,15 +269,34 @@ export component PlaybackOptions inherits Panel {
         padding: 14px;
         spacing: 10px;
         Heading {
-            text: "Playback";
+            text: "Playback & Focus";
             height: 24px;
         }
         ScrollView {
             horizontal-scrollbar-policy: always-off;
             VerticalLayout {
-                spacing: 11px;
+                spacing: 10px;
                 alignment: start;
                 padding-right: 6px;
+                Small {
+                    text: "Timing preset";
+                    height: 16px;
+                }
+                HorizontalLayout {
+                    spacing: 5px;
+                    for p[i] in ["Fast","Balanced","Reliable"]: Btn {
+                        text: p;
+                        horizontal-stretch: 1;
+                        enabled: !Desk.locked;
+                        clicked=> {
+                            Desk.num(Cmd.preset, i);
+                        }
+                    }
+                }
+                if Desk.estimated-cycle != "": Small {
+                    text: Desk.estimated-cycle;
+                    color: Theme.accent;
+                }
                 CheckBox {
                     text: "Repeat continuously";
                     checked <=> Desk.continuous;
@@ -287,14 +306,14 @@ export component PlaybackOptions inherits Panel {
                     }
                 }
                 if !Desk.continuous: Field {
-                    title: "Cycles";
+                    title: "Repeat cycles";
                     value: Desk.repeats;
                     edited(v)=> {
                         Desk.repeats=v;
                     }
                 }
                 Field {
-                    title: "Interval between cycles";
+                    title: "Delay between cycles";
                     value: Desk.delay;
                     edited(v)=> {
                         Desk.delay=v;
@@ -314,8 +333,21 @@ export component PlaybackOptions inherits Panel {
                         Desk.speed=v;
                     }
                 }
+                Small {
+                    text: "When target loses focus";
+                    height: 17px;
+                }
+                ComboBox {
+                    enabled: !Desk.locked;
+                    model: ["Stop automation","Pause and wait","Automatically refocus target"];
+                    current-index: Desk.focus-policy;
+                    selected(v)=> {
+                        Desk.focus-policy=self.current-index;
+                        Desk.send(Cmd.change);
+                    }
+                }
                 CheckBox {
-                    text: "Restore cursor";
+                    text: "Restore cursor after run";
                     checked <=> Desk.restore;
                     enabled: !Desk.locked;
                     toggled=> {
@@ -328,6 +360,121 @@ export component PlaybackOptions inherits Panel {
                     enabled: !Desk.locked;
                     toggled=> {
                         Desk.send(Cmd.change);
+                    }
+                }
+                Btn {
+                    text: Desk.advanced-reliability ? "Hide advanced reliability" : "Advanced focus & click settings";
+                    flat: true;
+                    clicked=> {
+                        Desk.advanced-reliability = !Desk.advanced-reliability;
+                    }
+                }
+                if Desk.advanced-reliability: VerticalLayout {
+                    spacing: 8px;
+                    Small {
+                        text: "Focus recovery";
+                        color: Theme.accent;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Field {
+                            title: "Timeout";
+                            value: Desk.focus-timeout;
+                            edited(v)=> {
+                                Desk.focus-timeout=v;
+                            }
+                        }
+                        Field {
+                            title: "Attempts";
+                            value: Desk.focus-attempts;
+                            edited(v)=> {
+                                Desk.focus-attempts=v;
+                            }
+                        }
+                    }
+                    Field {
+                        title: "Recovery cooldown";
+                        value: Desk.focus-cooldown;
+                        edited(v)=> {
+                            Desk.focus-cooldown=v;
+                        }
+                    }
+                    CheckBox {
+                        text: "Resume after recovery";
+                        checked <=> Desk.focus-resume;
+                        enabled: !Desk.locked;
+                        toggled=> {
+                            Desk.send(Cmd.change);
+                        }
+                    }
+                    CheckBox {
+                        text: "Restore minimized window";
+                        checked <=> Desk.focus-restore-min;
+                        enabled: !Desk.locked;
+                        toggled=> {
+                            Desk.send(Cmd.change);
+                        }
+                    }
+                    CheckBox {
+                        text: "Pause on user app switch";
+                        checked <=> Desk.focus-pause-switch;
+                        enabled: !Desk.locked;
+                        toggled=> {
+                            Desk.send(Cmd.change);
+                        }
+                    }
+                    Small {
+                        text: "Foreground click reliability";
+                        color: Theme.accent;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Field {
+                            title: "Tolerance (px)";
+                            value: Desk.click-tolerance;
+                            edited(v)=> {
+                                Desk.click-tolerance=v;
+                            }
+                        }
+                        Field {
+                            title: "Settle delay";
+                            value: Desk.click-settle;
+                            edited(v)=> {
+                                Desk.click-settle=v;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Field {
+                            title: "Min hold";
+                            value: Desk.click-min-hold;
+                            edited(v)=> {
+                                Desk.click-min-hold=v;
+                            }
+                        }
+                        Field {
+                            title: "Move timeout";
+                            value: Desk.click-timeout;
+                            edited(v)=> {
+                                Desk.click-timeout=v;
+                            }
+                        }
+                    }
+                    Field {
+                        title: "Reposition retries";
+                        value: Desk.click-retries;
+                        edited(v)=> {
+                            Desk.click-retries=v;
+                        }
+                    }
+                    CheckBox {
+                        text: "Debug click logging";
+                        checked <=> Desk.click-debug;
+                        enabled: !Desk.locked;
+                        toggled=> {
+                            Desk.send(Cmd.change);
+                        }
                     }
                 }
             }

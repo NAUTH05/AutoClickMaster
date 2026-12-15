@@ -216,6 +216,113 @@ pub struct TargetIdentity {
     pub process: String,
     pub title: String,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FocusPolicy {
+    #[default]
+    StopOnFocusLoss,
+    PauseUntilFocused,
+    AutoRefocus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FocusConfig {
+    pub policy: FocusPolicy,
+    pub timeout_ms: u64,
+    pub max_attempts: u32,
+    pub cooldown_ms: u64,
+    pub resume_on_recover: bool,
+    pub restore_minimized: bool,
+    pub pause_on_user_switch: bool,
+}
+impl Default for FocusConfig {
+    fn default() -> Self {
+        Self {
+            policy: FocusPolicy::StopOnFocusLoss,
+            timeout_ms: 10_000,
+            max_attempts: 3,
+            cooldown_ms: 350,
+            resume_on_recover: true,
+            restore_minimized: false,
+            pause_on_user_switch: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClickConfig {
+    pub position_tolerance_px: i32,
+    pub settle_delay_ms: u64,
+    pub min_hold_ms: u64,
+    pub position_timeout_ms: u64,
+    pub max_reposition_attempts: u32,
+    pub debug_logging: bool,
+}
+impl Default for ClickConfig {
+    fn default() -> Self {
+        Self {
+            position_tolerance_px: 1,
+            settle_delay_ms: 8,
+            min_hold_ms: 20,
+            position_timeout_ms: 150,
+            max_reposition_attempts: 3,
+            debug_logging: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimingPreset {
+    Fast,
+    Balanced,
+    Reliable,
+}
+impl TimingPreset {
+    pub fn click_config(self) -> ClickConfig {
+        match self {
+            Self::Fast => ClickConfig {
+                position_tolerance_px: 2,
+                settle_delay_ms: 2,
+                min_hold_ms: 12,
+                position_timeout_ms: 80,
+                max_reposition_attempts: 2,
+                debug_logging: false,
+            },
+            Self::Balanced => ClickConfig::default(),
+            Self::Reliable => ClickConfig {
+                position_tolerance_px: 1,
+                settle_delay_ms: 18,
+                min_hold_ms: 35,
+                position_timeout_ms: 250,
+                max_reposition_attempts: 4,
+                debug_logging: false,
+            },
+        }
+    }
+    pub fn default_hold_ms(self) -> u64 {
+        match self {
+            Self::Fast => 15,
+            Self::Balanced => 30,
+            Self::Reliable => 45,
+        }
+    }
+    pub fn default_interval_ms(self) -> u64 {
+        match self {
+            Self::Fast => 25,
+            Self::Balanced => 80,
+            Self::Reliable => 150,
+        }
+    }
+    pub fn default_loop_delay_ms(self) -> u64 {
+        match self {
+            Self::Fast => 25,
+            Self::Balanced => 100,
+            Self::Reliable => 200,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Playback {
     pub speed: f64,
@@ -226,6 +333,10 @@ pub struct Playback {
     pub max_actions_per_second: u32,
     pub restore_cursor: bool,
     pub pause_on_input: bool,
+    #[serde(default)]
+    pub focus: FocusConfig,
+    #[serde(default)]
+    pub click: ClickConfig,
 }
 impl Default for Playback {
     fn default() -> Self {
@@ -238,6 +349,8 @@ impl Default for Playback {
             max_actions_per_second: 200,
             restore_cursor: false,
             pause_on_input: false,
+            focus: FocusConfig::default(),
+            click: ClickConfig::default(),
         }
     }
 }
@@ -326,6 +439,14 @@ impl Profile {
             || p.loop_delay_ms > 86_400_000
             || !(1..=1000).contains(&p.max_actions_per_second)
             || !(1..=60_000).contains(&p.min_interval_ms)
+            || !(500..=300_000).contains(&p.focus.timeout_ms)
+            || !(1..=20).contains(&p.focus.max_attempts)
+            || !(50..=10_000).contains(&p.focus.cooldown_ms)
+            || !(0..=16).contains(&p.click.position_tolerance_px)
+            || p.click.settle_delay_ms > 500
+            || p.click.min_hold_ms > 500
+            || !(10..=5_000).contains(&p.click.position_timeout_ms)
+            || !(1..=10).contains(&p.click.max_reposition_attempts)
         {
             return Err("Invalid playback settings".into());
         }
@@ -534,4 +655,49 @@ pub fn default_click(mode: Coordinates) -> Step {
             interval_ms: 100,
         },
     )
+}
+
+/// Estimated single-cycle duration in milliseconds (never presented as measured execution time).
+pub fn estimate_sequence_ms(steps: &[Step], playback: &Playback) -> u64 {
+    fn step_ms(s: &Step, click: &ClickConfig) -> u64 {
+        let body = match &s.action {
+            Action::Tap { hold_ms, .. } | Action::Combo { hold_ms, .. } => *hold_ms,
+            Action::Click {
+                count,
+                hold_ms,
+                interval_ms,
+                ..
+            } => {
+                let eff_hold = (*hold_ms).max(click.min_hold_ms);
+                let per_click = click.settle_delay_ms.saturating_add(eff_hold);
+                u64::from(*count)
+                    .saturating_mul(per_click)
+                    .saturating_add(u64::from(count.saturating_sub(1)).saturating_mul(*interval_ms))
+            }
+            Action::Wait { ms } => *ms,
+            Action::Repeat {
+                count,
+                interval_ms,
+                actions,
+            } => {
+                let inner: u64 = actions
+                    .iter()
+                    .filter(|a| a.enabled)
+                    .map(|a| step_ms(a, click))
+                    .fold(0u64, u64::saturating_add);
+                u64::from(*count)
+                    .saturating_mul(inner)
+                    .saturating_add(u64::from(count.saturating_sub(1)).saturating_mul(*interval_ms))
+            }
+            _ => 0,
+        };
+        s.before_ms.saturating_add(body).saturating_add(s.after_ms)
+    }
+    let raw: u64 = steps
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| step_ms(s, &playback.click))
+        .fold(0u64, u64::saturating_add);
+    let speed = playback.speed.clamp(0.05, 20.0);
+    (raw as f64 / speed).round() as u64
 }

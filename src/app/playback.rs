@@ -59,8 +59,13 @@ impl App {
             .target
             .clone()
             .ok_or("Select a target window before starting.")?;
-        target.validate(false)?;
         let p = self.p();
+        if p.playback.focus.policy == FocusPolicy::AutoRefocus && p.playback.focus.restore_minimized
+        {
+            target.validate_identity()?;
+        } else {
+            target.validate(false)?;
+        }
         let (steps, settings) = snapshot(
             self.list(),
             &p.playback,
@@ -104,16 +109,17 @@ impl App {
                 ));
             }
         }
-        let mouse = if usage.mouse {
-            p.mouse_backend
-        } else {
-            p.keyboard_backend
-        };
-        let keyboard = if usage.key { p.keyboard_backend } else { mouse };
-        let mut input = WinInput::new(target, mouse, keyboard, settings.restore_cursor)?;
+        let mut input = WinInput::new(
+            target,
+            p.mouse_backend,
+            p.keyboard_backend,
+            settings.restore_cursor,
+        )?
+        .with_click_config(settings.click.clone());
         input.bind(bound);
         self.host.pause_on_input(settings.pause_on_input);
-        self.engine.start(steps, settings, Box::new(input))?;
+        self.engine
+            .start(steps, settings.clone(), Box::new(input))?;
         u.set_modal(0);
         u.set_source_title(
             if test {
@@ -123,8 +129,23 @@ impl App {
             }
             .into(),
         );
-        if mouse == Backend::Foreground || keyboard == Backend::Foreground {
-            self.toast(u, "Focus the target during the countdown.");
+        if (usage.mouse && p.mouse_backend == Backend::Foreground)
+            || (usage.key && p.keyboard_backend == Backend::Foreground)
+        {
+            match settings.focus.policy {
+                FocusPolicy::AutoRefocus => {
+                    self.toast(u, "Auto-refocus enabled. Target will be focused if needed.");
+                }
+                FocusPolicy::PauseUntilFocused => {
+                    self.toast(
+                        u,
+                        "Focus the target; automation pauses whenever focus is lost.",
+                    );
+                }
+                FocusPolicy::StopOnFocusLoss => {
+                    self.toast(u, "Focus the target during the countdown.");
+                }
+            }
         }
         Ok(())
     }

@@ -90,6 +90,16 @@ impl App {
         );
         self.show_draft(u);
         update_rows(&self.rows, self.list(), t);
+        self.update_estimate(u);
+    }
+    pub(super) fn update_estimate(&self, u: &Ui) {
+        let list = self.list();
+        if list.is_empty() {
+            u.set_estimated_cycle("".into());
+        } else {
+            let ms = estimate_sequence_ms(list, &self.p().playback);
+            u.set_estimated_cycle(format!("Est. cycle: ~{}", duration_text(ms)).into());
+        }
     }
     pub(super) fn commit(&mut self, u: &Ui) -> AppResult<()> {
         if self.edit.is_none() {
@@ -118,6 +128,39 @@ impl App {
         if name.is_empty() || name.len() > 256 || desc.len() > 16384 {
             return Err("Enter a profile name up to 256 bytes and a shorter description.".into());
         }
+        let focus = FocusConfig {
+            policy: match u.get_focus_policy() {
+                1 => FocusPolicy::PauseUntilFocused,
+                2 => FocusPolicy::AutoRefocus,
+                _ => FocusPolicy::StopOnFocusLoss,
+            },
+            timeout_ms: parse_duration(&u.get_focus_timeout())?,
+            max_attempts: u
+                .get_focus_attempts()
+                .trim()
+                .parse()
+                .map_err(|_| "Enter focus recovery attempts from 1 to 20")?,
+            cooldown_ms: parse_duration(&u.get_focus_cooldown())?,
+            resume_on_recover: u.get_focus_resume(),
+            restore_minimized: u.get_focus_restore_min(),
+            pause_on_user_switch: u.get_focus_pause_switch(),
+        };
+        let click = ClickConfig {
+            position_tolerance_px: u
+                .get_click_tolerance()
+                .trim()
+                .parse()
+                .map_err(|_| "Enter cursor tolerance in pixels (0–16)")?,
+            settle_delay_ms: parse_duration(&u.get_click_settle())?,
+            min_hold_ms: parse_duration(&u.get_click_min_hold())?,
+            position_timeout_ms: parse_duration(&u.get_click_timeout())?,
+            max_reposition_attempts: u
+                .get_click_retries()
+                .trim()
+                .parse()
+                .map_err(|_| "Enter reposition retries from 1 to 10")?,
+            debug_logging: u.get_click_debug(),
+        };
         let settings = Playback {
             speed: u
                 .get_speed()
@@ -143,7 +186,27 @@ impl App {
                 .map_err(|_| "Enter an event rate from 1 to 1000")?,
             restore_cursor: u.get_restore(),
             pause_on_input: u.get_pause_input(),
+            focus,
+            click,
         };
+        if !(500..=300_000).contains(&settings.focus.timeout_ms)
+            || !(1..=20).contains(&settings.focus.max_attempts)
+            || !(50..=10_000).contains(&settings.focus.cooldown_ms)
+        {
+            return Err(
+                "Focus recovery: timeout 500 ms–5 min, attempts 1–20, cooldown 50 ms–10 s.".into(),
+            );
+        }
+        if !(0..=16).contains(&settings.click.position_tolerance_px)
+            || settings.click.settle_delay_ms > 500
+            || settings.click.min_hold_ms > 500
+            || !(10..=5_000).contains(&settings.click.position_timeout_ms)
+            || !(1..=10).contains(&settings.click.max_reposition_attempts)
+        {
+            return Err(
+                "Click reliability: tolerance 0–16 px, settle/hold <= 500 ms, timeout 10 ms–5 s, retries 1–10.".into(),
+            );
+        }
         if settings.countdown_ms > 3600000 {
             return Err("Countdown cannot exceed one hour".into());
         }
@@ -181,6 +244,7 @@ impl App {
         u.set_can_undo(self.tracks[i].can_undo());
         u.set_can_redo(self.tracks[i].can_redo());
         update_rows(&self.rows, self.list(), &self.tracks[i]);
+        self.update_estimate(u);
         self.compatibility_label(u);
         Ok(())
     }
@@ -317,66 +381,195 @@ impl App {
         self.rows(u);
         Ok(())
     }
-    pub(super) fn pick(&mut self, u: &Ui, kind: i32) -> AppResult<()> {
+    pub(super) fn apply_preset(&mut self, u: &Ui, n: i32) -> AppResult<()> {
+        let preset = match n {
+            0 => TimingPreset::Fast,
+            2 => TimingPreset::Reliable,
+            _ => TimingPreset::Balanced,
+        };
+        let p = self.pm();
+        p.playback.click = preset.click_config();
+        p.playback.loop_delay_ms = preset.default_loop_delay_ms();
+        let hold = preset.default_hold_ms();
+        let interval = preset.default_interval_ms();
+        if let Some(s) = p.single.as_mut()
+            && let Action::Click {
+                hold_ms,
+                interval_ms,
+                ..
+            } = &mut s.action
+        {
+            *hold_ms = hold;
+            *interval_ms = interval;
+        }
+        self.load_fields(u);
+        self.show_draft(u);
+        self.update_estimate(u);
+        self.touch();
+        self.toast(u, &format!("Applied {preset:?} timing preset"));
+        Ok(())
+    }
+
+    pub(super) fn apply_to_marked(&mut self, u: &Ui) -> AppResult<()> {
+        if self.source() != 0 {
+            return Err("Switch to Multi point to apply settings across points.".into());
+        }
+        let (t, v, budget) = self.data();
+        if t.marked.is_empty() {
+            return Err("Mark additional points with the checkmark first.".into());
+        }
+        t.transact(v, budget, |list, focus, marked| {
+            let src = locate(list, focus)
+                .ok_or("Select a source point first")?
+                .clone();
+            let Action::Click {
+                button: sb,
+                count: sc,
+                hold_ms: sh,
+                interval_ms: si,
+                ..
+            } = src.action
+            else {
+                return Err("Select a click point to copy settings from".into());
+            };
+            for step in list.iter_mut() {
+                if marked.contains(&step.id) {
+                    step.before_ms = src.before_ms;
+                    step.after_ms = src.after_ms;
+                    if let Action::Click {
+                        button,
+                        count,
+                        hold_ms,
+                        interval_ms,
+                        ..
+                    } = &mut step.action
+                    {
+                        *button = sb;
+                        *count = sc;
+                        *hold_ms = sh;
+                        *interval_ms = si;
+                    }
+                }
+            }
+            Ok(focus.into())
+        })?;
+        self.touch();
+        self.rows(u);
+        self.toast(u, "Applied button & timing to marked points");
+        Ok(())
+    }
+
+    pub(super) fn start_capture(&mut self, u: &Ui, intent: CaptureIntent) -> AppResult<()> {
         let mut points = vec![];
-        let label = if kind == 2 {
+        let mut target_rect = None;
+        let mut selected = None;
+        let label = if intent == CaptureIntent::PickTargetWindow {
             "Select window".into()
         } else {
             let t = self
                 .target
                 .as_ref()
-                .ok_or("Select a target window before picking a point.")?;
+                .ok_or("Select a target window before picking or editing points.")?;
             t.validate(false)?;
-            if kind == 3 {
-                let list = if u.get_inspector() && self.source() != 0 {
-                    locate(self.list(), &self.tracks[self.source()].focus)
+            let ((ox, oy), (w, h)) = t.geometry()?;
+            target_rect = Some((ox, oy, ox + w, oy + h));
+
+            if matches!(
+                intent,
+                CaptureIntent::EditPoints | CaptureIntent::AddMultiplePoints
+            ) && self.source() != 0
+            {
+                return Err("Switch to Multi point to use the Visual Point Editor.".into());
+            }
+
+            let focus_id = self.tracks[self.source()].focus.clone();
+            if matches!(
+                intent,
+                CaptureIntent::PreviewPoints
+                    | CaptureIntent::EditPoints
+                    | CaptureIntent::AddMultiplePoints
+                    | CaptureIntent::ReplaceSelectedPoint
+            ) {
+                let list = if intent == CaptureIntent::PreviewPoints
+                    && u.get_inspector()
+                    && self.source() != 0
+                {
+                    locate(self.list(), &focus_id)
                         .map(std::slice::from_ref)
                         .unwrap_or_default()
                 } else {
                     self.list()
                 };
                 for s in list {
-                    if let Some(p) = position(&s.action) {
-                        points.push(t.point(p)?.1)
+                    if let Some(p) = position(&s.action)
+                        && let Ok((_, screen)) = t.point(p)
+                    {
+                        if s.id == focus_id {
+                            selected = Some(points.len());
+                        }
+                        points.push(EditorPoint {
+                            id: Some(s.id.clone()),
+                            name: s.name.clone(),
+                            screen,
+                        });
                     }
                 }
             }
-            if kind == 3 && points.is_empty() {
-                return Err("Choose a mouse position to preview".into());
+            if intent == CaptureIntent::PreviewPoints && points.is_empty() {
+                return Err("Add or select a valid mouse position to preview.".into());
             }
-            t.process.clone()
+            if intent == CaptureIntent::ReplaceSelectedPoint {
+                let d = u.get_draft();
+                if d.uid.is_empty() || !matches!(d.kind, 0 | 6..=9) {
+                    return Err("Select a mouse point before replacing its position.".into());
+                }
+                self.pick_target_id = Some(d.uid.to_string());
+            } else {
+                self.pick_target_id = None;
+            }
+            t.title.clone()
         };
-        if kind == 1 && self.source() != 0 {
-            return Err("Switch to Multi point first".into());
-        }
-        self.picking = Some(kind);
+        self.picking = Some(intent);
         u.set_modal(0);
         if let Some(w) = self.window.upgrade() {
             let _ = w.hide();
         }
-        self.host.pick(label, kind as usize, points);
+        self.host.start_capture(CaptureConfig {
+            intent,
+            label,
+            target_rect,
+            selected,
+            points,
+        });
         Ok(())
     }
-    pub(super) fn captured(&mut self, u: &Ui, x: i32, y: i32) -> AppResult<()> {
-        if self.picking.is_none() {
-            self.idle()?;
-            self.commit(u)?;
-        }
+
+    pub(super) fn single_captured(
+        &mut self,
+        u: &Ui,
+        intent: CaptureIntent,
+        x: i32,
+        y: i32,
+    ) -> AppResult<()> {
         let t = self
             .target
             .as_ref()
             .ok_or("Select a target before capturing a position.")?;
         t.validate(false)?;
-        let i = self.source();
-        let mut d = u.get_draft();
-        let add = i == 0 && self.picking != Some(0);
+        let d = u.get_draft();
         let mode = if d.uid.is_empty() || d.coord == 3 {
             Coordinates::Client
         } else {
             coords(d.coord)
         };
         let p = t.from_screen(x, y, mode)?;
-        if add {
+        if intent == CaptureIntent::ReplaceSelectedPoint {
+            let target_id = self
+                .pick_target_id
+                .take()
+                .unwrap_or_else(|| self.tracks[self.source()].focus.clone());
+            self.replace_point_position(u, &target_id, p, mode, x, y)?;
+        } else {
             let mut step = new_step(0);
             if let Action::Click { position, .. } = &mut step.action {
                 *position = p;
@@ -386,19 +579,168 @@ impl App {
             track.select("");
             track.insert(list, b, vec![step], false, false)?;
             self.touch();
+            self.rows(u);
+            self.toast(u, &format!("Added point at ({x}, {y}) • {mode:?}"));
+        }
+        Ok(())
+    }
+
+    fn replace_point_position(
+        &mut self,
+        u: &Ui,
+        target_id: &str,
+        p: Position,
+        mode: Coordinates,
+        x: i32,
+        y: i32,
+    ) -> AppResult<()> {
+        let orig = locate(self.list(), target_id)
+            .ok_or("Selected point is no longer available.")?
+            .clone();
+        let mut updated = orig;
+        match &mut updated.action {
+            Action::Click { position, .. }
+            | Action::Move { position }
+            | Action::Button { position, .. }
+            | Action::Scroll { position, .. } => {
+                *position = p;
+            }
+            _ => return Err("Select a mouse action before replacing its position.".into()),
+        }
+        if self.source() != 3 {
+            self.tracks[self.source()].select(target_id);
+        }
+        self.replace(updated)?;
+        self.touch();
+        self.rows(u);
+        self.toast(u, &format!("Updated position ({x}, {y}) • {mode:?}"));
+        Ok(())
+    }
+
+    pub(super) fn points_committed(
+        &mut self,
+        u: &Ui,
+        _intent: CaptureIntent,
+        editor_points: Vec<EditorPoint>,
+    ) -> AppResult<()> {
+        if self.source() != 0 {
+            return Err("Multi point sequence is no longer active.".into());
+        }
+        let t = self
+            .target
+            .clone()
+            .ok_or("Select a target window before saving points.")?;
+        t.validate(false)?;
+        let default_hold = self.p().playback.click.min_hold_ms.max(30);
+        let (track, list, budget) = self.data();
+        track.transact(list, budget, |steps, focus, _| {
+            let mut next = Vec::with_capacity(editor_points.len());
+            for (idx, ep) in editor_points.iter().enumerate() {
+                if let Some(existing_id) = &ep.id
+                    && let Some(orig) = steps.iter().find(|s| &s.id == existing_id)
+                {
+                    let mut updated = orig.clone();
+                    let mode = position(&updated.action)
+                        .map(|p| {
+                            if p.mode == Coordinates::Cursor {
+                                Coordinates::Client
+                            } else {
+                                p.mode
+                            }
+                        })
+                        .unwrap_or(Coordinates::Client);
+                    let pos = t.from_screen(ep.screen.0, ep.screen.1, mode)?;
+                    if let Action::Click { position, .. }
+                    | Action::Move { position }
+                    | Action::Button { position, .. }
+                    | Action::Scroll { position, .. } = &mut updated.action
+                    {
+                        *position = pos;
+                    }
+                    next.push(updated);
+                } else {
+                    let pos = t.from_screen(ep.screen.0, ep.screen.1, Coordinates::Client)?;
+                    let mut step = Step::new(
+                        if ep.name.is_empty() {
+                            format!("Point {}", idx + 1)
+                        } else {
+                            ep.name.clone()
+                        },
+                        Action::Click {
+                            position: pos,
+                            button: Button::Left,
+                            count: 1,
+                            hold_ms: default_hold,
+                            interval_ms: 80,
+                        },
+                    );
+                    if step.name.is_empty() {
+                        step.name = format!("Point {}", idx + 1);
+                    }
+                    next.push(step);
+                }
+            }
+            let next_focus = if next.iter().any(|s| s.id == focus) {
+                focus.to_string()
+            } else {
+                next.last().map(|s| s.id.clone()).unwrap_or_default()
+            };
+            *steps = next;
+            Ok(next_focus)
+        })?;
+        self.touch();
+        self.rows(u);
+        self.toast(
+            u,
+            &format!("Saved {} click point(s)", self.p().points.len()),
+        );
+        Ok(())
+    }
+
+    /// Global F9 coordinate capture handler.
+    pub(super) fn captured(&mut self, u: &Ui, x: i32, y: i32) -> AppResult<()> {
+        if self.picking.is_some() {
+            return Ok(());
+        }
+        self.idle()?;
+        self.commit(u)?;
+        let t = self
+            .target
+            .as_ref()
+            .ok_or("Select a target before capturing a position.")?;
+        t.validate(false)?;
+        let i = self.source();
+        let d = u.get_draft();
+        let mode = if d.uid.is_empty() || d.coord == 3 {
+            Coordinates::Client
+        } else {
+            coords(d.coord)
+        };
+        let p = t.from_screen(x, y, mode)?;
+        let should_replace = if i == 0 {
+            u.get_f9_replace() && !d.uid.is_empty() && matches!(d.kind, 0 | 6..=9)
+        } else {
+            true
+        };
+        if !should_replace {
+            let mut step = new_step(0);
+            if let Action::Click { position, .. } = &mut step.action {
+                *position = p;
+            }
+            let (track, list, b) = self.data();
+            step.name = format!("Point {}", list.len() + 1);
+            track.select("");
+            track.insert(list, b, vec![step], false, false)?;
+            self.touch();
+            self.rows(u);
+            self.toast(u, &format!("Added point ({x}, {y}) • {mode:?}"));
         } else {
             if d.uid.is_empty() || !matches!(d.kind, 0 | 6..=9) {
-                return Err("Select a mouse action before capturing".into());
+                return Err("Select a mouse action before replacing its position.".into());
             }
-            d.x = p.x.to_string().into();
-            d.y = p.y.to_string().into();
-            d.coord = mode as i32;
-            u.set_draft(d);
-            self.edit = Some(Instant::now());
-            self.commit(u)?;
+            let id = d.uid.to_string();
+            self.replace_point_position(u, &id, p, mode, x, y)?;
         }
-        self.rows(u);
-        self.toast(u, &format!("Captured ({x}, {y}) • {mode:?}"));
         Ok(())
     }
 }

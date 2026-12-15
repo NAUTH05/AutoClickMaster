@@ -18,6 +18,23 @@ impl App {
         u.set_max_rate(b.max_actions_per_second.to_string().into());
         u.set_restore(b.restore_cursor);
         u.set_pause_input(b.pause_on_input);
+        u.set_focus_policy(match b.focus.policy {
+            FocusPolicy::StopOnFocusLoss => 0,
+            FocusPolicy::PauseUntilFocused => 1,
+            FocusPolicy::AutoRefocus => 2,
+        });
+        u.set_focus_timeout(duration_text(b.focus.timeout_ms).into());
+        u.set_focus_attempts(b.focus.max_attempts.to_string().into());
+        u.set_focus_cooldown(duration_text(b.focus.cooldown_ms).into());
+        u.set_focus_resume(b.focus.resume_on_recover);
+        u.set_focus_restore_min(b.focus.restore_minimized);
+        u.set_focus_pause_switch(b.focus.pause_on_user_switch);
+        u.set_click_tolerance(b.click.position_tolerance_px.to_string().into());
+        u.set_click_settle(duration_text(b.click.settle_delay_ms).into());
+        u.set_click_min_hold(duration_text(b.click.min_hold_ms).into());
+        u.set_click_timeout(duration_text(b.click.position_timeout_ms).into());
+        u.set_click_retries(b.click.max_reposition_attempts.to_string().into());
+        u.set_click_debug(b.click.debug_logging);
         u.set_keys(strings(&p.hotkeys));
         u.set_conflicts(strings(&self.conflicts));
         u.set_light(cfg.light);

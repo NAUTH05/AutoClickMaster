@@ -57,10 +57,45 @@ fn reserved_keys(keys: &[String]) -> Vec<u16> {
 pub fn physical_generation() -> u64 {
     PHYSICAL.load(Ordering::Relaxed)
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureIntent {
+    AddSinglePoint,
+    AddMultiplePoints,
+    ReplaceSelectedPoint,
+    PickTargetWindow,
+    PreviewPoints,
+    EditPoints,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorPoint {
+    pub id: Option<String>,
+    pub name: String,
+    pub screen: (i32, i32),
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureConfig {
+    pub intent: CaptureIntent,
+    pub label: String,
+    pub target_rect: Option<(i32, i32, i32, i32)>,
+    pub selected: Option<usize>,
+    pub points: Vec<EditorPoint>,
+}
+
 #[derive(Debug, Clone)]
 pub enum HostEvent {
     Command(usize),
     Captured(i32, i32),
+    SingleCaptured {
+        intent: CaptureIntent,
+        x: i32,
+        y: i32,
+    },
+    PointsCommitted {
+        intent: CaptureIntent,
+        points: Vec<EditorPoint>,
+    },
     KeyCaptured(Key, String),
     PickEnded,
     WindowPicked(isize),
@@ -72,7 +107,19 @@ pub struct RecordingSession {
     pub recorder: Recorder,
     pub target: Option<Target>,
 }
-type PickerState = (String, usize, Vec<(i32, i32)>);
+#[derive(Default)]
+struct PickerState {
+    intent: Option<CaptureIntent>,
+    label: String,
+    target_rect: Option<(i32, i32, i32, i32)>,
+    points: Vec<EditorPoint>,
+    selected: Option<usize>,
+    dragging: Option<usize>,
+    undo: Vec<Vec<EditorPoint>>,
+    error: String,
+    confirm_clear: bool,
+    committed: bool,
+}
 struct HookShared {
     engine: Arc<Engine>,
     sender: SyncSender<HostEvent>,
@@ -208,8 +255,19 @@ impl HookHost {
         }
         false
     }
-    pub fn pick(&self, label: String, kind: usize, points: Vec<(i32, i32)>) {
-        *self.shared.picker.lock().unwrap() = (label, kind, points);
+    pub fn start_capture(&self, cfg: CaptureConfig) {
+        *self.shared.picker.lock().unwrap() = PickerState {
+            intent: Some(cfg.intent),
+            label: cfg.label,
+            target_rect: cfg.target_rect,
+            points: cfg.points,
+            selected: cfg.selected,
+            dragging: None,
+            undo: Vec::new(),
+            error: String::new(),
+            confirm_clear: false,
+            committed: false,
+        };
         unsafe {
             let _ = PostThreadMessageW(
                 self.shared.thread.load(Ordering::Acquire),
@@ -365,7 +423,7 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     unsafe {
         if code == HC_ACTION as i32 {
             let m = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            if m.flags & 1 == 0 && m.dwExtraInfo != INPUT_TAG {
+            if m.flags & 3 == 0 && m.dwExtraInfo != INPUT_TAG {
                 physical();
                 let p = Position {
                     x: f64::from(m.pt.x),
@@ -583,6 +641,27 @@ unsafe extern "system" fn tray_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         DefWindowProcW(h, msg, w, l)
     }
 }
+fn in_target_rect(rect: Option<(i32, i32, i32, i32)>, x: i32, y: i32) -> bool {
+    match rect {
+        Some((l, t, r, b)) => x >= l && x < r && y >= t && y < b,
+        None => true,
+    }
+}
+
+fn hit_marker(points: &[EditorPoint], x: i32, y: i32) -> Option<usize> {
+    const RADIUS_SQ: i64 = 18 * 18;
+    points
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, p)| {
+            let dx = i64::from(p.screen.0 - x);
+            let dy = i64::from(p.screen.1 - y);
+            dx * dx + dy * dy <= RADIUS_SQ
+        })
+        .map(|(i, _)| i)
+}
+
 unsafe fn show_picker(instance: Option<HINSTANCE>) {
     unsafe {
         let class = WNDCLASSW {
@@ -597,7 +676,7 @@ unsafe fn show_picker(instance: Option<HINSTANCE>) {
         if let Ok(h) = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class.lpszClassName,
-            w!("Click to capture · Escape to cancel"),
+            w!("Visual Point Editor · Enter to save · Esc to cancel"),
             WS_POPUP | WS_VISIBLE,
             GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN),
@@ -608,19 +687,38 @@ unsafe fn show_picker(instance: Option<HINSTANCE>) {
             instance,
             None,
         ) {
-            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 125, LWA_ALPHA);
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 155, LWA_ALPHA);
             let _ = SetForegroundWindow(h);
-            SetTimer(Some(h), 1, 90000, None);
+            SetTimer(Some(h), 1, 180_000, None);
         } else {
             notify(HostEvent::PickEnded);
-            notify(HostEvent::Warning("Cannot open the desktop picker".into()));
+            notify(HostEvent::Warning(
+                "Cannot open the visual point editor".into(),
+            ));
         }
     }
 }
+
 unsafe extern "system" fn picker_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_MOUSEMOVE => {
+                if let Some(s) = SHARED.get()
+                    && let Ok((x, y)) = cursor()
+                {
+                    let mut st = s.picker.lock().unwrap();
+                    if let Some(idx) = st.dragging {
+                        if in_target_rect(st.target_rect, x, y) {
+                            if let Some(pt) = st.points.get_mut(idx) {
+                                pt.screen = (x, y);
+                            }
+                            st.error.clear();
+                        } else {
+                            st.error =
+                                "Keep markers inside the highlighted target client area.".into();
+                        }
+                    }
+                }
                 let _ = InvalidateRect(Some(h), None, true);
                 LRESULT(0)
             }
@@ -630,71 +728,304 @@ unsafe extern "system" fn picker_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 if let Some(s) = SHARED.get()
                     && let Ok((x, y)) = cursor()
                 {
-                    let (label, kind, points) = &*s.picker.lock().unwrap();
+                    let st = s.picker.lock().unwrap();
                     let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
                     let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
                     let mut rect = RECT::default();
                     let _ = GetClientRect(h, &mut rect);
-                    let dx = (x - left + 18).min(rect.right - 440).max(0);
-                    let dy = (y - top + 24).min(rect.bottom - 68).max(0);
-                    SetBkColor(dc, COLORREF(0x653114));
+
+                    // 1. Target client-area boundary frame
+                    if let Some((tl, tt, tr, tb)) = st.target_rect {
+                        let pen = CreatePen(PS_SOLID, 2, COLORREF(0xebb650)); // accent blue-ish BGR
+                        let null_brush = GetStockObject(NULL_BRUSH);
+                        let old_pen = SelectObject(dc, pen.into());
+                        let old_brush = SelectObject(dc, null_brush);
+                        let _ = Rectangle(dc, tl - left, tt - top, tr - left, tb - top);
+                        SelectObject(dc, old_pen);
+                        SelectObject(dc, old_brush);
+                        let _ = DeleteObject(pen.into());
+                    }
+
+                    // 2. Dashed connecting lines between sequence points (1 -> 2 -> 3 ...)
+                    if st.points.len() >= 2 {
+                        let pen = CreatePen(PS_DASH, 1, COLORREF(0xd8b490));
+                        let old_pen = SelectObject(dc, pen.into());
+                        let _ = SetBkMode(dc, TRANSPARENT);
+                        for pair in st.points.windows(2) {
+                            let _ =
+                                MoveToEx(dc, pair[0].screen.0 - left, pair[0].screen.1 - top, None);
+                            let _ = LineTo(dc, pair[1].screen.0 - left, pair[1].screen.1 - top);
+                        }
+                        SelectObject(dc, old_pen);
+                        let _ = DeleteObject(pen.into());
+                    }
+
+                    // 3. Numbered circular markers with selected amber highlight
+                    for (i, pt) in st.points.iter().enumerate() {
+                        let is_sel = st.selected == Some(i);
+                        let r = if is_sel { 16 } else { 13 };
+                        let cx = pt.screen.0 - left;
+                        let cy = pt.screen.1 - top;
+                        let fill = CreateSolidBrush(if is_sel {
+                            COLORREF(0x1295f3) // amber/orange in BGR
+                        } else {
+                            COLORREF(0xeb6b50) // brand blue in BGR
+                        });
+                        let border = CreatePen(PS_SOLID, 2, COLORREF(0xffffff));
+                        let old_b = SelectObject(dc, fill.into());
+                        let old_p = SelectObject(dc, border.into());
+                        let _ = Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+                        SelectObject(dc, old_b);
+                        SelectObject(dc, old_p);
+                        let _ = DeleteObject(fill.into());
+                        let _ = DeleteObject(border.into());
+
+                        let _ = SetBkMode(dc, TRANSPARENT);
+                        SetTextColor(dc, COLORREF(0xffffff));
+                        let num = format!("{}", i + 1);
+                        let num_w: Vec<u16> = num.encode_utf16().collect();
+                        let _ = TextOutW(dc, cx - (num.len() as i32 * 4), cy - 8, &num_w);
+
+                        if !pt.name.is_empty() {
+                            SetBkColor(dc, COLORREF(0x28201c));
+                            let _ = SetBkMode(dc, OPAQUE);
+                            let tag = format!(" {} ", pt.name);
+                            let tag_w: Vec<u16> = tag.encode_utf16().take(32).collect();
+                            let _ = TextOutW(dc, cx + r + 5, cy - 8, &tag_w);
+                        }
+                    }
+
+                    // 4. Floating HUD near cursor with coordinates & contextual controls
+                    let dx = (x - left + 20).min(rect.right - 520).max(8);
+                    let dy = (y - top + 24).min(rect.bottom - 92).max(8);
+                    let _ = SetBkMode(dc, OPAQUE);
+                    SetBkColor(dc, COLORREF(0x3a261c));
                     SetTextColor(dc, COLORREF(0xffffff));
-                    let line = format!("  {label}    X {x}   Y {y}  ");
+                    let client_str = if let Some((tl, tt, _, _)) = st.target_rect {
+                        format!("Client ({}, {})  •  Screen ({x}, {y})", x - tl, y - tt)
+                    } else {
+                        format!("Screen ({x}, {y})")
+                    };
+                    let header = format!(
+                        "  {}  •  {}  •  {} pts  ",
+                        st.label,
+                        client_str,
+                        st.points.len()
+                    );
                     let _ = TextOutW(
                         dc,
                         dx,
                         dy,
-                        &line.encode_utf16().take(66).collect::<Vec<_>>(),
+                        &header.encode_utf16().take(90).collect::<Vec<_>>(),
                     );
-                    let help = match kind {
-                        1 => "  Click to add points    Enter to finish    Esc to close  ",
-                        2 => "  Click a window to select    Esc to cancel  ",
-                        3 => "  Preview    Esc to close  ",
-                        _ => "  Click to select    Esc to cancel  ",
+                    let help = match st.intent {
+                        Some(CaptureIntent::EditPoints | CaptureIntent::AddMultiplePoints) => {
+                            if st.confirm_clear {
+                                "  Press C again to clear ALL points  •  Any other key cancels  "
+                            } else {
+                                "  Click empty: Add  •  Drag marker: Move  •  Del: Delete  •  Ctrl+Z: Undo  •  C: Clear  •  Enter: Save  •  Esc: Cancel  "
+                            }
+                        }
+                        Some(CaptureIntent::ReplaceSelectedPoint) => {
+                            "  Click inside target to replace selected point position  •  Esc: Cancel  "
+                        }
+                        Some(CaptureIntent::AddSinglePoint) => {
+                            "  Click inside target to set click point  •  Esc: Cancel  "
+                        }
+                        Some(CaptureIntent::PickTargetWindow) => {
+                            "  Click any window to select it as target  •  Esc: Cancel  "
+                        }
+                        Some(CaptureIntent::PreviewPoints) | None => {
+                            "  Preview mode (read-only)  •  Click or press Esc to close  "
+                        }
                     };
                     let _ = TextOutW(dc, dx, dy + 20, &help.encode_utf16().collect::<Vec<_>>());
-                    for (i, (px, py)) in points.iter().enumerate() {
+                    if !st.error.is_empty() {
+                        SetBkColor(dc, COLORREF(0x2e2640));
+                        SetTextColor(dc, COLORREF(0x9c94ff));
+                        let err_line = format!("  {}  ", st.error);
                         let _ = TextOutW(
                             dc,
-                            *px - left - 7,
-                            *py - top - 9,
-                            &format!(" {} ", i + 1).encode_utf16().collect::<Vec<_>>(),
+                            dx,
+                            dy + 40,
+                            &err_line.encode_utf16().take(96).collect::<Vec<_>>(),
                         );
                     }
                 }
                 let _ = EndPaint(h, &ps);
                 LRESULT(0)
             }
+            WM_LBUTTONDOWN => {
+                if let Some(s) = SHARED.get()
+                    && let Ok((x, y)) = cursor()
+                {
+                    let mut st = s.picker.lock().unwrap();
+                    st.confirm_clear = false;
+                    if matches!(
+                        st.intent,
+                        Some(CaptureIntent::EditPoints | CaptureIntent::AddMultiplePoints)
+                    ) && let Some(idx) = hit_marker(&st.points, x, y)
+                    {
+                        let snap = st.points.clone();
+                        st.undo.push(snap);
+                        st.selected = Some(idx);
+                        st.dragging = Some(idx);
+                        st.error.clear();
+                        let _ = SetCapture(h);
+                        let _ = InvalidateRect(Some(h), None, true);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONUP => {
                 if let Some(s) = SHARED.get()
                     && let Ok((x, y)) = cursor()
                 {
-                    let kind = s.picker.lock().unwrap().1;
-                    if kind == 2 {
-                        let _ = ShowWindow(h, SW_HIDE);
-                        notify(HostEvent::WindowPicked(super::window_at(x, y)));
-                    } else if kind != 3 {
-                        notify(HostEvent::Captured(x, y));
-                    }
-                    if kind == 1 {
-                        s.picker.lock().unwrap().2.push((x, y));
+                    let mut st = s.picker.lock().unwrap();
+                    if st.dragging.take().is_some() {
+                        let _ = ReleaseCapture();
                         let _ = InvalidateRect(Some(h), None, true);
                         return LRESULT(0);
                     }
+                    match st.intent {
+                        Some(CaptureIntent::PickTargetWindow) => {
+                            drop(st);
+                            let _ = ShowWindow(h, SW_HIDE);
+                            notify(HostEvent::WindowPicked(super::window_at(x, y)));
+                            let _ = DestroyWindow(h);
+                        }
+                        Some(CaptureIntent::PreviewPoints) | None => {
+                            drop(st);
+                            let _ = DestroyWindow(h);
+                        }
+                        Some(
+                            intent @ (CaptureIntent::AddSinglePoint
+                            | CaptureIntent::ReplaceSelectedPoint),
+                        ) => {
+                            if !in_target_rect(st.target_rect, x, y) {
+                                st.error =
+                                    "Point is outside the selected target client area.".into();
+                                let _ = InvalidateRect(Some(h), None, true);
+                                return LRESULT(0);
+                            }
+                            st.committed = true;
+                            drop(st);
+                            notify(HostEvent::SingleCaptured { intent, x, y });
+                            let _ = DestroyWindow(h);
+                        }
+                        Some(CaptureIntent::EditPoints | CaptureIntent::AddMultiplePoints) => {
+                            if !in_target_rect(st.target_rect, x, y) {
+                                st.error =
+                                    "Point is outside the selected target client area.".into();
+                                let _ = InvalidateRect(Some(h), None, true);
+                                return LRESULT(0);
+                            }
+                            let snap = st.points.clone();
+                            st.undo.push(snap);
+                            let n = st.points.len() + 1;
+                            st.points.push(EditorPoint {
+                                id: None,
+                                name: format!("Point {n}"),
+                                screen: (x, y),
+                            });
+                            st.selected = Some(st.points.len() - 1);
+                            st.error.clear();
+                            let _ = InvalidateRect(Some(h), None, true);
+                        }
+                    }
                 }
-                let _ = DestroyWindow(h);
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                let vk = w.0 as u32;
+                if let Some(s) = SHARED.get() {
+                    let mut st = s.picker.lock().unwrap();
+                    let editable = matches!(
+                        st.intent,
+                        Some(CaptureIntent::EditPoints | CaptureIntent::AddMultiplePoints)
+                    );
+                    if vk == 13 {
+                        // Enter: commit draft
+                        if editable && !st.committed {
+                            st.committed = true;
+                            let intent = st.intent.unwrap();
+                            let pts = st.points.clone();
+                            drop(st);
+                            notify(HostEvent::PointsCommitted {
+                                intent,
+                                points: pts,
+                            });
+                        } else {
+                            drop(st);
+                        }
+                        let _ = DestroyWindow(h);
+                        return LRESULT(0);
+                    }
+                    if vk == 27 {
+                        // Escape: cancel and discard all uncommitted draft changes
+                        drop(st);
+                        let _ = DestroyWindow(h);
+                        return LRESULT(0);
+                    }
+                    if editable {
+                        if (vk == 0x2e || vk == 0x08)
+                            && let Some(idx) = st.selected
+                        {
+                            // Delete / Backspace
+                            if idx < st.points.len() {
+                                let snap = st.points.clone();
+                                st.undo.push(snap);
+                                st.points.remove(idx);
+                                st.selected = if st.points.is_empty() {
+                                    None
+                                } else {
+                                    Some(idx.min(st.points.len() - 1))
+                                };
+                                st.confirm_clear = false;
+                                st.error.clear();
+                                let _ = InvalidateRect(Some(h), None, true);
+                            }
+                            return LRESULT(0);
+                        }
+                        if vk == b'Z' as u32 && GetAsyncKeyState(0x11) < 0 {
+                            // Ctrl+Z: undo
+                            if let Some(prev) = st.undo.pop() {
+                                st.points = prev;
+                                st.selected = st.selected.and_then(|i| {
+                                    if st.points.is_empty() {
+                                        None
+                                    } else {
+                                        Some(i.min(st.points.len() - 1))
+                                    }
+                                });
+                                st.confirm_clear = false;
+                                st.error.clear();
+                                let _ = InvalidateRect(Some(h), None, true);
+                            }
+                            return LRESULT(0);
+                        }
+                        if vk == b'C' as u32 {
+                            // C twice: clear all with confirmation
+                            if st.confirm_clear {
+                                let snap = st.points.clone();
+                                st.undo.push(snap);
+                                st.points.clear();
+                                st.selected = None;
+                                st.confirm_clear = false;
+                                st.error.clear();
+                            } else if !st.points.is_empty() {
+                                st.confirm_clear = true;
+                            }
+                            let _ = InvalidateRect(Some(h), None, true);
+                            return LRESULT(0);
+                        }
+                        st.confirm_clear = false;
+                    }
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
                 notify(HostEvent::PickEnded);
-                LRESULT(0)
-            }
-            WM_KEYDOWN if w.0 == 13 => {
-                let _ = DestroyWindow(h);
-                LRESULT(0)
-            }
-            WM_KEYDOWN if w.0 == 27 => {
-                let _ = DestroyWindow(h);
                 LRESULT(0)
             }
             WM_KILLFOCUS if !IsWindowVisible(h).as_bool() => LRESULT(0),

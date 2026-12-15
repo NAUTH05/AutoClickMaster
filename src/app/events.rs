@@ -208,6 +208,10 @@ impl App {
                 self.command(u, cmd, "", 0)?;
             }
             HostEvent::Captured(x, y) => self.captured(u, x, y)?,
+            HostEvent::SingleCaptured { intent, x, y } => self.single_captured(u, intent, x, y)?,
+            HostEvent::PointsCommitted { intent, points } => {
+                self.points_committed(u, intent, points)?
+            }
             HostEvent::Warning(e) => {
                 if let Some(i) = self
                     .p()
@@ -250,6 +254,7 @@ impl App {
             }
             HostEvent::PickEnded => {
                 self.picking = None;
+                self.pick_target_id = None;
                 if let Some(w) = self.window.upgrade() {
                     w.show().map_err(|e| e.to_string())?;
                 }
@@ -280,7 +285,12 @@ impl App {
         if self.probe.is_some() && !state.active() {
             self.finish_probe(u, state);
         }
-        if self.last != state && state == State::Error {
+        if self.last != state
+            && matches!(
+                state,
+                State::Error | State::TargetUnavailable | State::RecoveryFailed
+            )
+        {
             u.set_error(snap.error.clone().into())
         }
         if (self.last.active() || self.last == State::Recording)
@@ -295,25 +305,16 @@ impl App {
         u.set_recording(state == State::Recording || self.countdown.is_some());
         u.set_working(self.converting || self.picking.is_some());
         if state != State::Recording {
-            u.set_paused(state == State::Paused);
+            u.set_paused(matches!(state, State::Paused | State::PausedInput));
         }
         let status = if self.converting {
             "Processing"
         } else if self.countdown.is_some() {
             "Starting"
-        } else if u.get_paused() {
+        } else if state == State::Recording && u.get_paused() {
             "Paused"
         } else {
-            match state {
-                State::Idle => "Idle",
-                State::Running => "Running",
-                State::Preparing => "Starting",
-                State::Stopping => "Stopping",
-                State::Completed => "Completed",
-                State::Error => "Error",
-                State::Recording => "Recording",
-                State::Paused => "Paused",
-            }
+            state.label()
         };
         u.set_status(status.into());
         u.set_current_id(if state.active() {
@@ -322,7 +323,11 @@ impl App {
             Default::default()
         });
         u.set_current(if state.active() {
-            snap.current_name.into()
+            if !snap.status_detail.is_empty() && state.paused_like() {
+                snap.status_detail.into()
+            } else {
+                snap.current_name.into()
+            }
         } else {
             Default::default()
         });
@@ -335,13 +340,24 @@ impl App {
             } else if let Some((n, elapsed, _)) = self.host.record_info() {
                 format!("{elapsed}s  •  {n} events")
             } else {
+                let rec = if snap.focus_recoveries > 0 {
+                    format!("  •  {} refocus", snap.focus_recoveries)
+                } else {
+                    String::new()
+                };
                 format!(
-                    "{}s  •  {} {}  •  {} {}",
+                    "{}s  •  {} {}  •  {} {} ({} inputs){}",
                     snap.elapsed.as_secs(),
                     snap.cycles,
                     if snap.cycles == 1 { "cycle" } else { "cycles" },
+                    snap.logical_clicks,
+                    if snap.logical_clicks == 1 {
+                        "click"
+                    } else {
+                        "clicks"
+                    },
                     snap.actions,
-                    if snap.actions == 1 { "input" } else { "inputs" }
+                    rec
                 )
             }
             .into(),

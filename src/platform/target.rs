@@ -24,6 +24,31 @@ impl Target {
     pub fn hwnd(&self) -> HWND {
         HWND(self.handle as *mut _)
     }
+    pub fn is_minimized(&self) -> bool {
+        unsafe { IsIconic(self.hwnd()).as_bool() }
+    }
+    pub fn is_foreground(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.hwnd() }
+    }
+    /// Attempt to restore foreground focus using documented Win32 APIs only.
+    /// Never bypasses Windows focus restrictions, never restores minimized windows
+    /// unless `restore_minimized` is explicitly enabled, and never focuses an unrelated process.
+    pub fn attempt_refocus(&self, restore_minimized: bool) -> Result<bool, String> {
+        self.validate_identity()?;
+        let h = self.hwnd();
+        unsafe {
+            if IsIconic(h).as_bool() {
+                if !restore_minimized {
+                    return Err(
+                        "Target is minimized; restore it or enable minimized recovery.".into(),
+                    );
+                }
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(h);
+            Ok(GetForegroundWindow() == h)
+        }
+    }
     pub fn validate(&self, foreground: bool) -> AppResult<()> {
         self.validate_identity()?;
         unsafe {

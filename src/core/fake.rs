@@ -1,17 +1,47 @@
 //! Deterministic observation backend. Never touches the system keyboard or mouse.
 use super::{
     action::*,
-    engine::{Input, InputBackend},
+    engine::{BackendError, FocusStatus, Input, InputBackend, InputKind},
 };
 use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
-#[derive(Default)]
+
 pub struct Observation {
     pub inputs: Vec<(Instant, Input)>,
     pub cleanups: u64,
     pub failure: Option<String>,
+    pub focus: FocusStatus,
+    pub mouse_foreground: bool,
+    pub keyboard_foreground: bool,
+    /// If `Some(n)`, `attempt_refocus` returns `Ok(true)` and sets `focus = Focused` on the `n`th attempt (1-based).
+    /// If `None`, `attempt_refocus` always returns `Ok(false)` (Windows refused activation).
+    pub refocus_succeeds_on: Option<u32>,
+    pub refocus_attempts: u32,
+    pub restore_minimized_seen: bool,
+    pub physical_gen: u64,
+    /// Drop focus automatically after emitting the Nth input (1-based).
+    pub lose_focus_after_emit: Option<usize>,
+    pub validate_kinds: Vec<InputKind>,
+}
+impl Default for Observation {
+    fn default() -> Self {
+        Self {
+            inputs: Vec::new(),
+            cleanups: 0,
+            failure: None,
+            focus: FocusStatus::Focused,
+            mouse_foreground: false,
+            keyboard_foreground: false,
+            refocus_succeeds_on: None,
+            refocus_attempts: 0,
+            restore_minimized_seen: false,
+            physical_gen: 0,
+            lose_focus_after_emit: None,
+            validate_kinds: Vec::new(),
+        }
+    }
 }
 pub struct FakeInput {
     pub observation: Arc<Mutex<Observation>>,
@@ -26,23 +56,95 @@ impl FakeInput {
             observation,
         )
     }
+    fn requires_focus(obs: &Observation, kind: InputKind) -> bool {
+        match kind {
+            InputKind::Mouse => obs.mouse_foreground,
+            InputKind::Keyboard => obs.keyboard_foreground,
+            InputKind::Any => obs.mouse_foreground && obs.keyboard_foreground,
+        }
+    }
 }
 impl InputBackend for FakeInput {
     fn validate(&mut self) -> AppResult<()> {
-        match &self.observation.lock().unwrap().failure {
-            Some(e) => Err(e.clone()),
-            None => Ok(()),
+        self.validate_for(InputKind::Any)
+            .map_err(BackendError::into_string)
+    }
+    fn validate_for(&mut self, kind: InputKind) -> Result<(), BackendError> {
+        let mut obs = self.observation.lock().unwrap();
+        obs.validate_kinds.push(kind);
+        if let Some(e) = &obs.failure {
+            return Err(BackendError::Fatal(e.clone()));
         }
+        match obs.focus {
+            FocusStatus::Unavailable => {
+                return Err(BackendError::TargetUnavailable(
+                    "Target closed or unavailable".into(),
+                ));
+            }
+            FocusStatus::Minimized => {
+                return Err(BackendError::TargetMinimized("Target is minimized".into()));
+            }
+            FocusStatus::Unfocused if Self::requires_focus(&obs, kind) => {
+                return Err(BackendError::FocusLost(
+                    "Target lost focus; foreground automation stopped".into(),
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
     }
     fn emit(&mut self, input: Input) -> AppResult<()> {
-        self.observation
-            .lock()
-            .unwrap()
-            .inputs
-            .push((Instant::now(), input));
+        self.emit_checked(input).map_err(BackendError::into_string)
+    }
+    fn emit_checked(&mut self, input: Input) -> Result<(), BackendError> {
+        let kind = input.kind();
+        self.validate_for(kind)?;
+        let mut obs = self.observation.lock().unwrap();
+        obs.inputs.push((Instant::now(), input));
+        if obs.lose_focus_after_emit == Some(obs.inputs.len()) {
+            obs.focus = FocusStatus::Unfocused;
+            obs.lose_focus_after_emit = None;
+        }
         Ok(())
     }
     fn release_all(&mut self) {
         self.observation.lock().unwrap().cleanups += 1;
+    }
+    fn focus_status(&self, kind: InputKind) -> FocusStatus {
+        let obs = self.observation.lock().unwrap();
+        if !Self::requires_focus(&obs, kind)
+            && !matches!(obs.focus, FocusStatus::Unavailable | FocusStatus::Minimized)
+        {
+            return FocusStatus::NotRequired;
+        }
+        obs.focus
+    }
+    fn attempt_refocus(&mut self, restore_minimized: bool) -> Result<bool, BackendError> {
+        let mut obs = self.observation.lock().unwrap();
+        if obs.focus == FocusStatus::Unavailable {
+            return Err(BackendError::TargetUnavailable("Target closed".into()));
+        }
+        if obs.focus == FocusStatus::Minimized && !restore_minimized {
+            return Err(BackendError::TargetMinimized("Target is minimized".into()));
+        }
+        if obs.focus == FocusStatus::Minimized && restore_minimized {
+            obs.restore_minimized_seen = true;
+        }
+        obs.refocus_attempts += 1;
+        if obs
+            .refocus_succeeds_on
+            .is_some_and(|n| obs.refocus_attempts >= n)
+        {
+            obs.focus = FocusStatus::Focused;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    fn physical_generation(&self) -> u64 {
+        self.observation.lock().unwrap().physical_gen
+    }
+    fn mouse_is_foreground(&self) -> bool {
+        self.observation.lock().unwrap().mouse_foreground
     }
 }

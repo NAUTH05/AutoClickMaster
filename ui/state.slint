@@ -1,7 +1,7 @@
 export enum Cmd {
-    tick, events, compact, navigate, mode, apply, revert, choose, mark, fold, drag, add, duplicate, remove, toggle, up, down, group, ungroup, copy, paste, undo, redo, trim, no-moves, no-idle, test, save,
-    start, pause, stop, emergency, record, discard, merge, pick, preview, pick-window, key, cancel-key, shortcut, reset-key, select-target, refresh, target-search, probe, verdict, receiver, hide,
-    create, clone-profile, delete-profile, select-profile, open-profile, run-profile, favorite, search, import-file, export-file, change, raw, load-raw, confirm, dismiss
+    tick, events, compact, navigate, mode, apply, revert, choose, mark, fold, drag, add, duplicate, remove, toggle, up, down, group, ungroup, copy, paste, undo, redo, trim, no-moves, no-idle, test, test-row, save,
+    start, pause, stop, emergency, record, discard, merge, pick, edit-points, replace-pos, preview, pick-window, key, cancel-key, shortcut, reset-key, select-target, refresh, target-search, probe, verdict, receiver, hide,
+    create, clone-profile, delete-profile, select-profile, open-profile, run-profile, favorite, search, import-file, export-file, change, raw, load-raw, confirm, dismiss, preset, apply-marked
 }
 
 export struct Row { uid:string, title:string, detail:string, timing:string, glyph:string, level:int, active:bool, group:bool, folded:bool, marked:bool, category:int }
@@ -76,6 +76,22 @@ export global Desk {
     in-out property <string> countdown;
     in-out property <bool> restore;
     in-out property <bool> pause-input;
+    in-out property <int> focus-policy;
+    in-out property <string> focus-timeout;
+    in-out property <string> focus-attempts;
+    in-out property <string> focus-cooldown;
+    in-out property <bool> focus-resume;
+    in-out property <bool> focus-restore-min;
+    in-out property <bool> focus-pause-switch;
+    in-out property <string> click-tolerance;
+    in-out property <string> click-settle;
+    in-out property <string> click-min-hold;
+    in-out property <string> click-timeout;
+    in-out property <string> click-retries;
+    in-out property <bool> click-debug;
+    in-out property <bool> advanced-reliability;
+    in-out property <bool> f9-replace;
+    in-out property <string> estimated-cycle;
     in-out property <int> record-mode;
     in-out property <int> record-scope;
     in-out property <bool> record-move;

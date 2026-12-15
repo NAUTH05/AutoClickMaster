@@ -124,7 +124,7 @@ component Controls inherits HorizontalLayout {
     }
     Badge {
         text: Desk.status;
-        ink: Desk.recording || Desk.status=="Error" ? Theme.danger : Desk.paused ? Theme.accent : Theme.good;
+        ink: Desk.recording || Desk.status=="Error" || Desk.status=="Target unavailable" || Desk.status=="Recovery failed" ? Theme.danger : Desk.paused || Desk.status=="Waiting for focus" || Desk.status=="Recovering focus" || Desk.status=="Paused (input)" ? Theme.accent : Theme.good;
     }
     Btn {
         text: Desk.narrow ? "SOS" : "Emergency stop";

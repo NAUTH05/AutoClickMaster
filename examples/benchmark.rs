@@ -77,11 +77,18 @@ fn main() -> Result<(), String> {
             thread::sleep(Duration::from_millis(10));
             received = test_window::counters(&target);
         }
+        let diag = test_window::diagnostics(&target).unwrap_or_default();
+        let missing = snap.logical_clicks.saturating_sub(diag.completed_clicks);
+        let duplicates = diag.completed_clicks.saturating_sub(snap.logical_clicks);
         let result = serde_json::json!({
-            "kind":"Win32 background engine + benchmark harness (no Slint UI)",
+            "kind":"Win32 background engine + cooperative receiver benchmark (no Slint UI)",
             "idle_seconds":5, "idle_cpu_percent":idle.0, "idle_working_set_mib":idle.1,
             "active_seconds":10, "active_cpu_percent":active.0, "active_working_set_mib":active.1,
-            "inputs":snap.actions, "cycles":snap.cycles,
+            "inputs":snap.actions, "logical_clicks":snap.logical_clicks, "cycles":snap.cycles,
+            "receiver_downs":diag.downs, "receiver_ups":diag.ups,
+            "receiver_completed_clicks":diag.completed_clicks,
+            "missing_clicks":missing, "duplicate_clicks":duplicates,
+            "last_hold_us":diag.last_hold_us,
             "stop_join_ms":latency.as_secs_f64()*1000.0,
             "max_schedule_late_ms":snap.max_late.as_secs_f64()*1000.0,
             "immediate_counters":initial, "receiver_counters":received, "engine_error":snap.error
